@@ -17,6 +17,9 @@ const CONTRACT = [
   'COMPANY_SIZE', 'COUNTRY', 'INDUSTRY_TYPE', 'WEBSITE_NAME', 'LINKEDIN_URL'
 ];
 
+/** A profile address the per-person lookup found for one of the seeded people. */
+const FOUND_BY_LOOKUP = 'https://www.linkedin.com/in/jose-garcia-2b7c9d1/';
+
 const acme = {
   id: 'c1', input: 'https://www.linkedin.com/company/acme/', type: 'url', slug: 'acme',
   url: 'https://www.linkedin.com/company/acme/', name: 'Acme Corp',
@@ -27,15 +30,19 @@ const acme = {
     { name: 'Jane Doe', designation: 'Chief Technology Officer', url: 'https://www.linkedin.com/in/jane-doe/?trk=public',
       urlVerified: true, currentEmployer: 'current', sourceType: 'linkedin', cat: 'C-Suite',
       pri: 1, score: 110, priority: 'P1', email: 'jane.doe@acme.io', emailStatus: 'pattern from Hunter.io (domain-verified)' },
-    { name: 'José García', designation: 'VP of Engineering, Acme', url: '',
-      urlVerified: false, currentEmployer: 'official', sourceType: 'official', cat: 'Engineering',
+    // Found by the per-person profile lookup: a real address that was not a
+    // search-result hit, so it is labelled "found by a profile search".
+    { name: 'José García', designation: 'VP of Engineering, Acme', url: FOUND_BY_LOOKUP,
+      urlVerified: false, linkedinSource: 'search', resolveState: 'auto',
+      currentEmployer: 'official', sourceType: 'official', cat: 'Engineering',
       evidenceUrl: 'https://www.acme.example/leadership', pri: 2, score: 90, priority: 'P2' },
     // A past role is listed in the UI but must never reach the CSV.
     { name: 'Old Hand', designation: 'Former CEO', url: 'https://www.linkedin.com/in/old-hand/',
       urlVerified: true, currentEmployer: 'review-past', cat: 'C-Suite', pri: 1, score: 80, priority: 'P1' },
     // A company page is not a person, so its LINKEDIN_URL must stay blank.
+    // The lookup ran for this person and found nothing, which is a final answer.
     { name: 'Bad Link', designation: 'Head of Product', url: 'https://www.linkedin.com/company/acme/',
-      urlVerified: false, currentEmployer: 'current', cat: 'Product', pri: 2, score: 60, priority: 'P2' }
+      urlVerified: false, resolveState: 'no_match', currentEmployer: 'current', cat: 'Product', pri: 2, score: 60, priority: 'P2' }
   ],
   discovery: { resolve: { attempts: 2, resolved: 1, state: 'ok' } }
 };
@@ -47,7 +54,8 @@ const lupin = {
   website: 'https://www.lupin.com', country: '', factSource: 'linkedin',
   status: 'done', outcome: '', error: '',
   people: [
-    { name: 'Nilesh D Gupta', designation: 'Managing Director', url: '',
+    // The lookup searched for this person and Bing returned nothing: a final answer.
+    { name: 'Nilesh D Gupta', designation: 'Managing Director', url: '', resolveState: 'no_match',
       urlVerified: false, currentEmployer: 'official', sourceType: 'official', cat: 'C-Suite',
       evidenceUrl: 'https://www.lupin.com/leadership', pri: 1, score: 100, priority: 'P1' }
   ],
@@ -83,11 +91,12 @@ const SEED_ROWS = [
 
 // The rows the download must contain, in order.
 // Rows come out by company name, then by priority and score: P1 before P2.
+// The grid lists people only — a company without one writes no row at all.
 const EXPECTED_ROWS = [
   ['Jane', 'Doe', 'Chief Technology Officer', 'jane.doe@acme.io', 'Acme Corp', '201-500 employees',
     'India', 'Software Development', 'acme.example', 'https://www.linkedin.com/in/jane-doe/'],
   ['José', 'García', 'VP of Engineering, Acme', '', 'Acme Corp', '201-500 employees',
-    'India', 'Software Development', 'acme.example', ''],
+    'India', 'Software Development', 'acme.example', FOUND_BY_LOOKUP],
   ['Bad', 'Link', 'Head of Product', '', 'Acme Corp', '201-500 employees',
     'India', 'Software Development', 'acme.example', ''],
   ['Nilesh', 'D Gupta', 'Managing Director', '', 'Lupin limited', '26,000+ employees',
@@ -411,6 +420,50 @@ const closePanel = `(() => { document.dispatchEvent(new KeyboardEvent('keydown',
 const pickFilter = (name) => `(() => { const c = [...document.querySelectorAll('#filterRow .chip')].find(x => x.dataset.f === ${JSON.stringify(name)}); if (!c) return false; c.click(); return true; })()`;
 const activeFilter = `((document.querySelector('#filterRow .chip.active') || {}).dataset || {}).f || ''`;
 
+/** The last cell of every person row: its text, its link (if any) and its tooltip. */
+const linkedinCells = `(() => [...document.querySelectorAll('.res-table tbody tr')].map(tr => {
+  const td = tr.lastElementChild;
+  const a = td.querySelector('a');
+  return { name: tr.children[0].textContent + ' ' + tr.children[1].textContent,
+    text: td.textContent.trim(), href: a ? a.href : '', title: td.title, hasLink: !!a };
+}))()`;
+
+/** The "Find missing LinkedIn URLs" control: is the button offered, and what does the line under it say. */
+const findMissingState = `(() => {
+  const b = document.getElementById('btnFindMissing');
+  const n = document.getElementById('findMissingNote');
+  return { there: !!b, button: !!b && !b.classList.contains('hidden'), disabled: !!b && b.disabled,
+    note: n ? n.textContent.replace(/\\s+/g, ' ').trim() : '' };
+})()`;
+
+/**
+ * The LINKEDIN_URL column on one page, against the CSV: a found profile is a
+ * real link whose address and text are the CSV value; an empty cell has no
+ * link and says why; the lookup control is offered only when it could act.
+ */
+async function checkLinkedinColumn(label, page) {
+  const cells = await page.eval(linkedinCells);
+  const byName = Object.fromEntries(cells.map(c => [c.name, c]));
+  const found = byName['José García'];
+  check(label + ': a profile found by the lookup is a real link whose address and text are exactly the CSV value',
+    !!found && found.hasLink && found.href === FOUND_BY_LOOKUP && found.text === FOUND_BY_LOOKUP, JSON.stringify(found));
+  const hit = byName['Jane Doe'];
+  check(label + ': a profile found while researching is the same link, with its tracking removed',
+    !!hit && hit.hasLink && hit.href === 'https://www.linkedin.com/in/jane-doe/' && hit.text === 'https://www.linkedin.com/in/jane-doe/',
+    JSON.stringify(hit));
+  const blank = byName['Nilesh D Gupta'];
+  check(label + ': a blank LinkedIn cell holds no link and its tooltip says why it is empty',
+    !!blank && !blank.hasLink && blank.text === '' && /Searched for this name/.test(blank.title), JSON.stringify(blank));
+  const bad = byName['Bad Link'];
+  check(label + ': a company page stored where a person link belongs is neither a link nor text',
+    !!bad && !bad.hasLink && bad.text === '', JSON.stringify(bad));
+  const control = await page.eval(findMissingState);
+  check(label + ': "Find missing LinkedIn URLs" is not offered once everyone has been searched for',
+    control.there && control.button === false, JSON.stringify(control));
+  check(label + ': the line under the results says the cells are empty because nothing tied these people to the company',
+    /2 people have no LinkedIn URL: no profile turned up that ties any of them to their company/.test(control.note), control.note);
+}
+
 async function verifyCsv(label, text, expectedRows) {
   const table = parseCsv(text);
   check(label + ': header is exactly the 10-column contract', same(table[0], CONTRACT), JSON.stringify(table[0]));
@@ -441,15 +494,16 @@ try {
     !!(ping && ping.ok && ping.version === manifestVersion), JSON.stringify(ping));
   check('popup: table header is exactly the 10-column contract', same(s.headers, CONTRACT), JSON.stringify(s.headers));
   check('popup: every on-screen person row reads exactly like its CSV row',
-    s.rows.length === 5 && same(s.rows.slice(0, 4), EXPECTED_ROWS), JSON.stringify(s.rows));
+    s.rows.length === 4 && same(s.rows, EXPECTED_ROWS), JSON.stringify(s.rows));
   check('popup: a possibly-past role is not shown as a prospect (it is never exported)',
-    s.rows.slice(0, 4).every(r => r[0] !== 'Old'), JSON.stringify(s.rows.map(r => r[0])));
-  check('popup: the review row still has exactly 10 cells and explains itself',
-    s.rows.length === 5 && s.rows[4].length === 10 && /No matching LinkedIn profiles/.test(s.rows[4][2]), JSON.stringify(s.rows[4]));
+    s.rows.every(r => r[0] !== 'Old'), JSON.stringify(s.rows.map(r => r[0])));
+  check('popup: a company with no accepted person writes no row and no notice row (the grid is data only)',
+    s.rows.length === 4 && !s.rows.some(r => r.some(v => /Empty Co/.test(v))), JSON.stringify(s.rows.map(r => r[4])));
   check('popup: no TSV or full-field export button exists anywhere',
-    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(', '));
+    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(','));
   const unbound = await unboundButtons(popup);
   check('popup: every button on the page has its handler connected', unbound.length === 0, unbound.join(', '));
+  await checkLinkedinColumn('popup', popup);
   await popup.shot(join(qaDir, 'e2e-popup.png'));
   await popup.eval("document.getElementById('cardResults').scrollIntoView({ block: 'start' })");
   await sleep(250);
@@ -552,11 +606,12 @@ try {
   check('results: no error banner is showing', !s.guard, s.guard);
   check('results: table header is exactly the 10-column contract', same(s.headers, CONTRACT), JSON.stringify(s.headers));
   check('results: every on-screen person row reads exactly like its CSV row',
-    s.rows.length === 5 && same(s.rows.slice(0, 4), EXPECTED_ROWS), JSON.stringify(s.rows));
+    s.rows.length === 4 && same(s.rows, EXPECTED_ROWS), JSON.stringify(s.rows));
   check('results: no TSV or full-field export button exists anywhere',
-    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(', '));
+    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(','));
   const resultsUnbound = await unboundButtons(results);
   check('results: every button on the page has its handler connected', resultsUnbound.length === 0, resultsUnbound.join(', '));
+  await checkLinkedinColumn('results', results);
   await results.shot(join(qaDir, 'e2e-results.png'));
 
   await results.eval(HOOKS);
@@ -581,6 +636,40 @@ try {
     !!resultsPanel && /Everything checks out/.test(resultsPanel.headline) && resultsPanel.findings.includes('export:ok'),
     JSON.stringify(resultsPanel));
   await results.eval(closePanel);
+
+  // ---- the lookup control follows the job in storage, without a reload ----
+  // Someone not searched for yet: the control appears and states what a press does.
+  const openJob = JSON.parse(JSON.stringify(SEED_JOB));
+  delete openJob.results[1].people[0].resolveState;      // Nilesh D Gupta
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: { ...openJob, updatedAt: 50 } }) + ')');
+  await results.reload();
+  await sleep(400);
+  let control = await results.eval(findMissingState);
+  check('results: "Find missing LinkedIn URLs" appears for a person not searched yet, and states the cap, the pacing and the Bing stop',
+    control.button === true && control.disabled === false &&
+    /2 people have no LinkedIn URL; 1 of them has not been searched for yet\. Looks this person up on Bing/.test(control.note) &&
+    /up to 6 per company per press/.test(control.note) &&
+    /about 2 seconds apart/.test(control.note) &&
+    /stops if Bing asks for a human check/.test(control.note), JSON.stringify(control));
+  await results.shot(join(qaDir, 'e2e-results-find-missing.png'));
+
+  // A lookup in flight: the button is not offered again and the line shows progress.
+  const busyJob = JSON.parse(JSON.stringify(openJob));
+  busyJob.finding = { total: 1, done: 0 };
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: { ...busyJob, updatedAt: 60 } }) + ')');
+  await results.reload();
+  await sleep(400);
+  control = await results.eval(findMissingState);
+  check('results: while a lookup runs the control is not offered again and the line shows its progress',
+    control.button === false && /Looking up LinkedIn profiles — 0 of 1/.test(control.note), JSON.stringify(control));
+  // The worker reports through storage; the open page follows it by itself.
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: { ...SEED_JOB, updatedAt: 70 } }) + ')');
+  await waitFor(async () => /2 people have no LinkedIn URL/.test((await results.eval(findMissingState)).note), 6000,
+    'the page to follow the end of the lookup');
+  control = await results.eval(findMissingState);
+  check('results: when the lookup ends the open page follows storage by itself',
+    control.button === false && /2 people have no LinkedIn URL/.test(control.note), JSON.stringify(control));
+
   check('results: no uncaught page errors', results.errors.length === 0, results.errors.join('\n'));
   await results.close();
 

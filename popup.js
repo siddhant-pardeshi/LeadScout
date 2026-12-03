@@ -1,7 +1,8 @@
 // LeadScout — popup controller (part 1: helpers, state, progress)
 
 import { DEFAULT_SETTINGS, parseInputs, buildCSV, exportRowCount, fmtEta, exportablePeople,
-  splitProspectName, linkedinUrlForExport, websiteNameForExport } from './lib/parse.js';
+  splitProspectName, linkedinUrlForExport, websiteNameForExport, blankProfileReason,
+  findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { KEY_PROVIDERS, KEY_LABELS, normalizeKeyMeta, keyStatus, fmtDate, localDateStr, isDateStr } from './lib/keys.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
 import { extractLinkedInCompany } from './lib/extract.js';
@@ -106,7 +107,8 @@ async function refresh() {
   job = st.job || job;
   renderProgress();
   renderResults(false);
-  if (!job || (!job.running && !job.paused)) stopPolling();
+  // Keep following while research runs, is paused, or a profile lookup is in flight.
+  if (!job || (!job.running && !job.paused && !job.finding)) stopPolling();
 }
 
 function applyTheme() {
@@ -297,31 +299,40 @@ function blankCell(reason) {
 
 // Profile-backfill surfacing: when Bing stalls the per-person lookup, the
 // empty LINKEDIN_URL column needs a visible reason, not silence.
-function resolveTotals(results) {
-  let attempts = 0, resolved = 0, blocked = false;
-  for (const c of (results || [])) {
-    const rs = c && c.discovery && c.discovery.resolve;
-    if (!rs) continue;
-    attempts += Number(rs.attempts) || 0;
-    resolved += Number(rs.resolved) || 0;
-    if (rs.state === 'blocked') blocked = true;
-  }
-  return { attempts: attempts, resolved: resolved, blocked: blocked };
-}
-
 function resolveSummary(results) {
-  const t = resolveTotals(results);
-  if (!t.attempts && !t.resolved) return '';
-  let txt = ' · profile lookup: ' + t.resolved + '/' + t.attempts + ' found';
-  if (t.blocked) txt += ' — paused by a Bing check: solve it, then ⟳ Refresh all';
-  return txt;
+  return lookupSummaryText(results);
 }
 
 function resolveTitle(comp) {
-  const rs = comp && comp.discovery && comp.discovery.resolve;
-  if (!rs || (!rs.attempts && rs.state !== 'blocked')) return '';
-  return 'profile lookup: ' + (rs.resolved || 0) + '/' + (rs.attempts || 0) +
-    (rs.state === 'blocked' ? ' — blocked by a Bing check; Refresh all after solving it' : '');
+  return lookupTitleText(comp);
+}
+
+/**
+ * The "Find missing LinkedIn URLs" control. It is offered only while a press
+ * would look someone up, and the line under it states how many are missing,
+ * what a press does (cap, pacing) and what stopped the last one.
+ */
+function renderFindMissing() {
+  const button = $('btnFindMissing');
+  const note = $('findMissingNote');
+  if (!button || !note) return;
+  const view = findMissingView(job, settings.maxResolvePerCompany);
+  button.classList.toggle('hidden', !view.showButton);
+  button.disabled = view.running || !!view.finding;
+  const text = findMissingNote(view, job);
+  note.textContent = text;
+  note.classList.toggle('hidden', !text);
+}
+
+async function doFindMissing() {
+  const button = $('btnFindMissing');
+  if (button) button.disabled = true;
+  startPolling();                       // the grid follows the lookup as it goes
+  const res = await sendMsgRetry({ type: 'findMissing' });
+  await loadState();
+  renderProgress();
+  renderResults(true);
+  toast(findMissingOutcome(res), 6500);
 }
 
 function linkEl(href, txt) {
@@ -396,6 +407,7 @@ function renderResults(force) {
   const verifiedCount = rows.filter(r => r.kind === 'person' && r.p.urlVerified).length;
   $('resSummary').textContent =
     peopleCount + ' people · ' + verifiedCount + ' verified' + resolveSummary(job.results || []);
+  renderFindMissing();
 
   const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search)).slice(0, 300);
   const tbody = $('resBody');
@@ -440,12 +452,20 @@ function renderResults(force) {
     tr.appendChild(tdText(c.industry || '', 'ds'));
     tr.appendChild(tdText(websiteNameForExport(c.website), 'ds'));
 
-    // The cell shows the profile address itself, as the CSV writes it.
+    // The cell shows the profile address itself, as the CSV writes it. A blank
+    // one says why in its tooltip; it is never filled with a guess.
     const profileUrl = linkedinUrlForExport(p.url);
     const tdL = document.createElement('td');
     tdL.className = 'url';
-    if (profileUrl) tdL.appendChild(linkEl(profileUrl, profileUrl));
-    else tdL.title = 'No LinkedIn profile found for this person — left empty, never guessed';
+    if (profileUrl) {
+      const a = linkEl(profileUrl, profileUrl);
+      if (p.linkedinSource === 'official-page') a.title = 'Link published on the company page';
+      else if (p.linkedinSource === 'search') a.title = 'Found by a profile search';
+      else a.title = 'LinkedIn profile';
+      tdL.appendChild(a);
+    } else {
+      tdL.title = blankProfileReason(p);
+    }
     tr.appendChild(tdL);
 
     frag.appendChild(tr);
@@ -727,7 +747,7 @@ async function enableResolve() {
   if (box) box.checked = true;
   settings.resolveProfiles = true;
   await sendMsgRetry({ type: 'setSettings', settings: settings });
-  toast('Profile lookup is on — Refresh all looks up the missing profiles');
+  toast('Profile lookup is on for new runs — for the results on screen, press Find missing LinkedIn URLs', 4500);
 }
 
 function openTroubleshootPanel() {
@@ -741,7 +761,8 @@ function openTroubleshootPanel() {
       'retry-failed': doRetryFailed,
       'refresh-all': doRefreshAll,
       'start-research': () => { closeTroubleshoot(); $('companyInput').focus(); },
-      'enable-resolve': enableResolve
+      'enable-resolve': enableResolve,
+      'find-missing': doFindMissing
     }
   });
 }
@@ -1053,6 +1074,7 @@ function wire() {
   on('btnTroubleshoot', openTroubleshootPanel);
   on('btnCopyCsv', doCopy);
   on('btnDlCsv', doDownload);
+  on('btnFindMissing', doFindMissing);
   on('btnOpenFull', () => chrome.tabs.create({ url: 'results.html' }));
   on('btnClearResults', doClearResults);
 
@@ -1124,7 +1146,7 @@ async function init() {
   renderResults(true);
   renderKeyWarnings();
   wire();
-  if (job && (job.running || job.paused)) startPolling();
+  if (job && (job.running || job.paused || job.finding)) startPolling();
   checkSwHealth();
 }
 

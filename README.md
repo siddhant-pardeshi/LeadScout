@@ -40,7 +40,7 @@ PROSPECT_FIRST_NAME,PROSPECT_LAST_NAME,DESIGNATION,EMAIL_ID,COMPANY_NAME,COMPANY
 - Names are split into first and last for you.
 - `EMAIL_ID` is filled when it can be sourced — verified through Hunter.io, or a pattern estimate marked `estimated — unverified`. Otherwise it stays blank.
 - `WEBSITE_NAME` is the company's real domain, only when a source-backed site was found.
-- `LINKEDIN_URL` only ever contains a real person profile (`/in/`, `/pub/`) that showed up in search. Never guessed. Never a company page. Tracking params stripped.
+- `LINKEDIN_URL` only ever contains a real person profile (`/in/`, `/pub/`) that LeadScout saw for that person: in a search result that names them at the company, or as the link published beside their name on the company's own site. Never guessed. Never a company page. Tracking params stripped.
 - "Former CEO at Acme" never comes back as a current role. People flagged as possibly-past are left out of the table and of the file.
 - Blank means blank. No filler rows.
 
@@ -88,6 +88,19 @@ There is no other format and no optional extra columns. The table on screen is t
 
 A value that contains a comma, a quote or a line break is quoted, so `Managing Director & CEO, Godrej Consumer Products` stays in **DESIGNATION** and never shifts the row.
 
+### When `LINKEDIN_URL` is blank
+
+Research writes a profile address only when it has seen one for that person. Many companies offer none — their leadership page publishes no profile links and their searches return none — so the column can come back empty while a public profile exists. The empty cell is deliberate: an address is never built from a name.
+
+To look those people up without running the research again, press **🔎 Find missing LinkedIn URLs** under the table, on the popup or the full results page. The button appears once research has finished and there is someone left to look up. The line under it says how many people have no address and how many of those have not been searched for yet.
+
+- One person at a time, about two seconds apart, at most **6 people per company per press**. A later press looks up people who have not been searched for yet before it repeats anyone, so a pass that Bing cut short never blocks the rest of the queue.
+- A result is used only when its own headline is that person's name and the headline or snippet names the company. A same-name profile that names no company is left out, and the empty cell's tooltip gives you the search to check it by hand.
+- The pass stops early and says so when Bing twice in a row answers with a page that has nothing to do with the names, a human check, or a consent screen. Nobody is marked "no profile" on a page like that, and the next press carries on.
+- Hover any empty cell for its reason: not looked up yet; searched and no profile of theirs at the company; a same-name profile without the company; no results from Bing; a page Bing could not answer properly; a human check that stopped the lookup.
+
+The same lookup can also run while research is in progress — switch on **Fill missing LinkedIn URLs during research** in Settings. It is off by default because it adds up to six searches per company, and that can use up Bing's patience before the research itself is done.
+
 ## Troubleshoot
 
 If a column looks empty, a button does nothing, or a download does not arrive: press **🩺 Troubleshoot**. It is in the popup's top bar, under the results, on the full results page and in the workspace.
@@ -97,10 +110,10 @@ It checks the extension and the export itself, then tells you what is wrong and 
 - whether the background part of the extension is running, and whether it is the same version as the page
 - whether every button on the page is connected
 - whether the export would contain rows right now — it builds the CSV and reads it back to confirm ten columns
-- how full each column is, and the real reason a column is sparse (for example: the LinkedIn lookup covers at most 6 people per company per run, or no Hunter.io key is saved, or Bing stopped the lookup with a human check)
+- how full each column is, and the real reason a column is sparse (for example: the LinkedIn lookup covers at most 6 people per company per run or press, or no Hunter.io key is saved, or Bing stopped the lookup with a human check)
 - whether a filter is narrowing what gets exported, and who was left out as a possibly-past role
 
-Where a fix is a single action, the finding has a button for it — reload the extension, show all rows again, resume research, retry failed companies, refresh the data, switch the profile lookup on. **Copy report** puts the whole diagnosis on the clipboard, so you can paste it into an issue or a message.
+Where a fix is a single action, the finding has a button for it — reload the extension, show all rows again, resume research, retry failed companies, refresh the data, run **Find missing LinkedIn URLs**, switch the profile lookup on. **Copy report** puts the whole diagnosis on the clipboard, so you can paste it into an issue or a message.
 
 When an export would produce no rows, LeadScout does not save an empty file. It opens Troubleshoot on the reason instead.
 
@@ -143,6 +156,7 @@ Settings → **API keys** saves each key into this browser only, with an optiona
 
 | Version | What changed |
 |---|---|
+| **2.5.7** | `LINKEDIN_URL` no longer stays empty when a profile was actually seen. Profiles at a `/pub/` address were dropped as they were found, an address with a sub-page (`/in/name/details/experience`) was kept on screen and blanked in the file, a leader named twice on a company page lost the link published beside them, and `/pub/` links in structured data were rewritten to `/in/`. One rule now decides what a person profile is — in discovery, the lookup, the table and the file. The lookup also finds a name with a middle initial and prefers the result whose own headline names the company. New **🔎 Find missing LinkedIn URLs** button under the table: it runs the per-person Bing lookup on finished results (6 people per company per press, about two seconds apart) instead of making you research everything again, and it stops with a reason when Bing answers with unrelated pages, a human check or a consent screen. A profile is still written only when a result names the person at the company. |
 | **2.5.6** | Two fixes for "13 companies, 12 empty". The shared Bing tab could end up on a dead frame after one company, so every later company reported *search results could not be read* — the reader now recreates the tab and retries, and the real error is recorded. The table is also **data only**: a company with no prospect contributes no row at all, no NO PROSPECT explanations. |
 | **2.5.5** | The crawler now follows the site's **own** links before guessing paths — it used to spend its whole page budget on `/leadership`, `/management`, … while the real `/about` page was never opened. Team grids built from plain elements (Framer/Webflow, no headings) are read too, and two accuracy nets run at the single point every candidate passes: a name containing role words is rejected, and a role that names another organisation ("Co-Founder of Chubbies and Loop", "Director of Whānau Advisory") never becomes an employee. Two Boxes went from 0 to 4 correct people with emails. |
 | **2.5.4** | `COUNTRY` fills from the company's own search snippets when no page states an address — the same country must appear in at least two results that name the company, so a passing "expands to the US" cannot relabel it. Welspun now exports `India · Textiles · 50,000+ employees · welspun.com` with only `LINKEDIN_URL` blank. |
@@ -163,8 +177,10 @@ Settings → **API keys** saves each key into this browser only, with an optiona
 ## Development
 
 ```bash
-node tools/test.mjs              # 119 checks: parsing, ranking, the CSV contract, the troubleshoot logic
+node tools/test.mjs              # 149 checks: parsing, ranking, the CSV contract, the troubleshoot logic, and the background script run against fixed Bing/LinkedIn/company pages
 node tools/diag_linkcheck.mjs    # standalone module-link check
+node tools/eval-evidence.mjs     # role classifier and evidence verifier on synthetic cases
+node tools/live-eval-evidence.mjs --offline   # the same on stored public excerpts, no network
 powershell -ExecutionPolicy Bypass -File tools\e2e.ps1   # real-browser test
 ```
 

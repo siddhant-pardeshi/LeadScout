@@ -5,7 +5,8 @@
 // its cell values with the exporter, so the page cannot drift from the file.
 
 import { DEFAULT_SETTINGS, buildCSV, exportRowCount, splitProspectName, exportablePeople,
-  linkedinUrlForExport, websiteNameForExport } from './lib/parse.js';
+  linkedinUrlForExport, websiteNameForExport, blankProfileReason,
+  findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
 import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
 
@@ -195,40 +196,40 @@ function reviewDisplay(comp, pastOnly) {
 
 // Profile-backfill surfacing: the resolver runs per company; without this the
 // "no LinkedIn URL" outcome is a silent mystery when Bing stalls it.
-function resolveTotals(results) {
-  let attempts = 0, resolved = 0, blocked = false;
-  for (const c of (results || [])) {
-    const rs = c && c.discovery && c.discovery.resolve;
-    if (!rs) continue;
-    attempts += Number(rs.attempts) || 0;
-    resolved += Number(rs.resolved) || 0;
-    if (rs.state === 'blocked') blocked = true;
-  }
-  return { attempts: attempts, resolved: resolved, blocked: blocked };
-}
-
 function resolveSummary(results) {
-  const t = resolveTotals(results);
-  if (!t.attempts && !t.resolved) return '';
-  let txt = ' · profile lookup: ' + t.resolved + '/' + t.attempts + ' found';
-  if (t.blocked) txt += ' — paused by a Bing check: solve it, then ⟳ Refresh all';
-  return txt;
+  return lookupSummaryText(results);
 }
 
 function resolveTitle(comp) {
-  const rs = comp && comp.discovery && comp.discovery.resolve;
-  if (!rs || (!rs.attempts && rs.state !== 'blocked')) return '';
-  return 'profile lookup: ' + (rs.resolved || 0) + '/' + (rs.attempts || 0) +
-    (rs.state === 'blocked' ? ' — blocked by a Bing check; Refresh all after solving it' : '');
+  return lookupTitleText(comp);
 }
 
-/** Why a person has no profile address, when the lookup recorded a reason. */
-function blankProfileReason(person) {
-  const state = person.resolveState;
-  if (state === 'consent' || state === 'captcha') return 'Bing asked for a human check — complete it, then Refresh all';
-  if (state === 'no_match') return 'Searched, but no LinkedIn profile naming this person was found';
-  if (state === 'no_name') return 'Name is too incomplete to search for';
-  return 'No LinkedIn profile found for this person — left empty, never guessed';
+/**
+ * The "Find missing LinkedIn URLs" control. It is offered only while a press
+ * would look someone up, and the line under it states how many are missing,
+ * what a press does (cap, pacing) and what stopped the last one.
+ */
+function renderFindMissing() {
+  const button = $('btnFindMissing');
+  const note = $('findMissingNote');
+  if (!button || !note) return;
+  const view = findMissingView(job, pageSettings.maxResolvePerCompany);
+  button.classList.toggle('hidden', !view.showButton);
+  button.disabled = view.running || !!view.finding;
+  const text = findMissingNote(view, job);
+  note.textContent = text;
+  note.classList.toggle('hidden', !text);
+}
+
+async function doFindMissing() {
+  const button = $('btnFindMissing');
+  if (button) button.disabled = true;
+  startPolling();                       // the grid follows the lookup as it goes
+  const res = await sendMsgRetry({ type: 'findMissing' });
+  const st = await chrome.storage.local.get(['job']);
+  job = st.job || job;
+  render(true);
+  toast(findMissingOutcome(res), 6500);
 }
 
 // Rebuild the table only when the data actually changed (the poll runs often).
@@ -256,6 +257,7 @@ function render(force) {
   $('resSummary').textContent =
     peopleCount + ' people · ' + verifiedCount + ' verified · ' +
     compCount + ' companies' + status;
+  renderFindMissing();
 
   const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search));
   const capped = visible.slice(0, 2000);
@@ -329,8 +331,8 @@ function startPolling() {
     job = st.job || job;
     render(false);
     // Keep live while running OR paused — a resume elsewhere must not leave
-    // this page dead.
-    if (!job || (!job.running && !job.paused)) stopPolling();
+    // this page dead — and while a profile lookup is in flight.
+    if (!job || (!job.running && !job.paused && !job.finding)) stopPolling();
   }, 1500);
 }
 
@@ -493,7 +495,7 @@ async function enableResolve() {
   const st = await chrome.storage.local.get(['settings']);
   const saved = { ...(st.settings || {}), resolveProfiles: true };
   await sendMsgRetry({ type: 'setSettings', settings: saved });
-  toast('Profile lookup is on — Refresh all looks up the missing profiles');
+  toast('Profile lookup is on for new runs — for the results on screen, press Find missing LinkedIn URLs', 4500);
 }
 
 function openPopup() {
@@ -512,7 +514,8 @@ function openTroubleshootPanel() {
       'retry-failed': () => requeue(queue.filter(q => q.status === 'failed')),
       'refresh-all': () => requeue(queue.filter(q => q.status === 'done')),
       'start-research': () => { closeTroubleshoot(); openPopup(); },
-      'enable-resolve': enableResolve
+      'enable-resolve': enableResolve,
+      'find-missing': doFindMissing
     }
   });
 }
@@ -536,14 +539,16 @@ function wire() {
   on('btnTroubleshoot', openTroubleshootPanel);
   on('btnCopyCsv', doCopy);
   on('btnDlCsv', doDownload);
+  on('btnFindMissing', doFindMissing);
 }
 
 async function init() {
-  const st = await chrome.storage.local.get(['job']);
+  const st = await chrome.storage.local.get(['job', 'settings']);
   job = st.job || null;
+  pageSettings = { ...(st.settings || {}) };
   render();
   wire();
-  if (job && (job.running || job.paused)) startPolling();
+  if (job && (job.running || job.paused || job.finding)) startPolling();
 }
 
 document.addEventListener('DOMContentLoaded', init);
