@@ -110,6 +110,18 @@ To look those people up without running the research again, press **🔎 Find mi
 
 The same lookup can also run while research is in progress — switch on **Fill missing LinkedIn URLs during research** in Settings. It is off by default because it adds up to six searches per company, and on Bing alone that can use up its patience before the research itself is done.
 
+## Filter by designation
+
+The list beside the search box narrows the table to one job — **CTO**, **CEO**, **Founder**, **Vice President**, **Managing Director**, any C-level — so you can verify one group at a time. It is on the popup, the full results page and the workspace, and it is built from the people on screen: it offers only the roles somebody there holds, with how many hold each.
+
+- **The table and the CSV agree.** With a designation chosen, **Download CSV** and **Copy CSV** write exactly the people in view. Troubleshoot says so, and its **Show everything again** clears the designation with the rest.
+- **A title can name several roles.** "Founder & CEO" is under *Any C-level*, *CEO* and *Founder*; "SVP, CTO" is under *Vice President* and *CTO*.
+- **The title is read as written.** A deputy, assistant or associate is not at the top of the role — "Deputy CTO" and "Assistant Vice President" are under *Other titles* — and neither is an aide: "Executive Assistant to the CEO" is not a CEO. "Chief Engineer", "Chief of Staff" and "Chief General Manager" lead a craft or a function, not the company. "Former CEO" is not a CEO.
+- **Search understands the role too.** Typing `CTO` or `vice president` finds "Chief Technology Officer" and "VP of Engineering", however the title is spelled.
+- **A role is a reading of the title a source published**, not a claim about the person. The designation itself is always in **DESIGNATION** — read it before you reach out.
+
+A filter that leaves nobody says so: the table names the filters that are on and how to widen them, instead of going blank. On **Needs review** it says how many companies need a review, since those are companies rather than people.
+
 ## Troubleshoot
 
 If a column looks empty, a button does nothing, or a download does not arrive: press **🩺 Troubleshoot**. It is in the popup's top bar, under the results, on the full results page and in the workspace.
@@ -171,6 +183,7 @@ Settings → **LinkedIn profile search** chooses which one the lookup asks: Serp
 
 | Version | What changed |
 |---|---|
+| **2.7.0** | **Filter by designation.** A list beside the search box — on the popup, the full results page and the workspace — narrows the table to one job: CTO, CEO, founder, vice president, managing director, any C-level and more. It is built from the people on screen, so it offers only the roles somebody holds and how many hold each, and a title that names several roles ("Founder & CEO") appears under each. The title is read as written: a deputy or an assistant is not the role, an aide to the executive is not the executive, a chief of a craft is not a chief officer, and a former role is not held. The CSV follows the chosen designation, Troubleshoot names it, and **Show everything again** clears it. Search now finds a role however it is spelled (`CTO` finds "Chief Technology Officer"). A filter that leaves nobody is said in the table, with the way back — including the **Needs review** view, which used to go blank. |
 | **2.6.0** | **The LinkedIn lookup no longer depends on Bing's mood.** When Bing limits automated searches from a network it does not refuse — it answers a person's name with results for some other question, under the title of the one that was asked, so the column stayed empty and nothing said why. LeadScout now recognises that answer, says plainly that Bing is limiting the network, and never fills a cell from a page like that. New, optional **profile search key**: save a free Serper key (2,500 queries, no card — a Brave Search API key works the same way) and each person is looked up through that service instead, held to the same strict rule, one query per person and two at most. Bing is read only when there is no key or the key is not accepted, and the line under the button says which one a press will ask. **Test profile search** in Settings checks a key with one real query. Troubleshoot offers **Open Settings** at the key when the lookup depends on Bing alone, and the popup opens there. |
 | **2.5.7** | `LINKEDIN_URL` no longer stays empty when a profile was actually seen. Profiles at a `/pub/` address were dropped as they were found, an address with a sub-page (`/in/name/details/experience`) was kept on screen and blanked in the file, a leader named twice on a company page lost the link published beside them, and `/pub/` links in structured data were rewritten to `/in/`. One rule now decides what a person profile is — in discovery, the lookup, the table and the file. The lookup also finds a name with a middle initial and prefers the result whose own headline names the company. New **🔎 Find missing LinkedIn URLs** button under the table: it runs the per-person Bing lookup on finished results (6 people per company per press, about two seconds apart) instead of making you research everything again, and it stops with a reason when Bing answers with unrelated pages, a human check or a consent screen. A profile is still written only when a result names the person at the company. |
 | **2.5.6** | Two fixes for "13 companies, 12 empty". The shared Bing tab could end up on a dead frame after one company, so every later company reported *search results could not be read* — the reader now recreates the tab and retries, and the real error is recorded. The table is also **data only**: a company with no prospect contributes no row at all, no NO PROSPECT explanations. |
@@ -193,14 +206,14 @@ Settings → **LinkedIn profile search** chooses which one the lookup asks: Serp
 ## Development
 
 ```bash
-node tools/test.mjs              # 169 checks: parsing, ranking, the CSV contract, the troubleshoot logic, the search-key adapter, and the background script run against fixed Bing/LinkedIn/company pages
+node tools/test.mjs              # 183 checks: parsing, ranking, the CSV contract, the troubleshoot logic, the designation filter, the search-key adapter, and the background script run against fixed Bing/LinkedIn/company pages
 node tools/diag_linkcheck.mjs    # standalone module-link check
 node tools/eval-evidence.mjs     # role classifier and evidence verifier on synthetic cases
 node tools/live-eval-evidence.mjs --offline   # the same on stored public excerpts, no network
 powershell -ExecutionPolicy Bypass -File tools\e2e.ps1   # real-browser test
 ```
 
-The real-browser test starts a throwaway Microsoft Edge profile with this folder loaded as an extension, feeds it a known research result, presses the real **Download CSV** and **Copy CSV** buttons on every page, and reads back what came out. It checks that the header is exactly the ten columns, that every row has ten fields, that the table on screen reads like the file, and that Troubleshoot finds and fixes what it should. It takes about 20 seconds and leaves your own browser profile untouched.
+The real-browser test starts a throwaway Microsoft Edge profile with this folder loaded as an extension, feeds it a known research result, presses the real **Download CSV** and **Copy CSV** buttons on every page, chooses a designation in the real list, and reads back what came out. It checks that the header is exactly the ten columns, that every row has ten fields, that the table on screen reads like the file, and that Troubleshoot finds and fixes what it should — 122 checks, about 45 seconds on the machine it was written on. Your own browser profile is never touched.
 
 It needs Microsoft Edge or a Chromium build. Google Chrome no longer loads an unpacked extension from the command line.
 
@@ -212,7 +225,8 @@ sidepanel.html/.css/.js  wide workspace: capture, edit, resolve, export
 content.js           on-page extractor (profile / list / team / selection)
 results.html/.js     full-page results view
 lib/                 parse · records · rank · ai · hunter · extract · keys · platform · verify-lead
-                     search (the optional profile search key) · diagnose (troubleshoot logic)
+                     search (the optional profile search key) · designations (what a job title names)
+                     role-select (the designation list on a page) · diagnose (troubleshoot logic)
                      troubleshoot (its panel) · ui-guard
 assets/              animated SVG previews
 tools/               unit tests, real-browser test, icon generator

@@ -29,6 +29,11 @@ import {
   SEARCH_PROVIDERS, SEARCH_TEST_QUERY, activeSearchProvider, searchRequest,
   readSearchAnswer, searchTestOutcome
 } from '../lib/search.js';
+import {
+  designationRoles, roleOptions, roleLabel, roleForSearch, hasRole, rowMatches,
+  filterName, noMatchNote
+} from '../lib/designations.js';
+import { fillRoleSelect } from '../lib/role-select.js';
 
 let passed = 0, failed = 0;
 function T(name, fn) {
@@ -1466,6 +1471,23 @@ T('diagnose: an active filter explains a smaller CSV and offers to clear it', ()
   assert.match(filter.detail, /"Product"/);
   assert.match(filter.detail, /contain 1 of 2 people/);
   assert.equal(diagnose(f).level, 'warn');
+});
+
+T('diagnose: a designation filter is named in the explanation of a smaller CSV', () => {
+  const other = company('Lupin limited', [person('Nilesh Gupta', { designation: 'Managing Director' })]);
+  const f = withResults([acme(), other], { ui: { filter: 'all', search: '', role: 'CTO' } });
+  f.comps = [acme()]; // only Jane Doe, the CTO, is in view
+  const filter = findingOf(diagnose(f), 'filter');
+  assert.equal(filter.level, 'warn');
+  assert.equal(filter.fix, 'reset-filters');
+  assert.match(filter.detail, /Only the designation "CTO" is in view/);
+  assert.match(filter.detail, /contain 1 of 2 people/);
+  // With a chip and a search on as well, all three are named.
+  const three = withResults([acme(), other], { ui: { filter: 'C-Suite', search: 'acme', role: 'CTO' } });
+  assert.match(findingOf(diagnose(three), 'filter').detail, /"C-Suite", the search "acme" and the designation "CTO"/);
+  // The old wording is unchanged when only the search box is on.
+  const two = withResults([acme(), other], { ui: { filter: 'all', search: 'acme' } });
+  assert.match(findingOf(diagnose(two), 'filter').detail, /Only the search "acme" is in view/);
 });
 
 T('diagnose: people left out as possibly-past roles are named as a count', () => {
@@ -2987,6 +3009,238 @@ await TA('worker: "Test profile search" asks one real query and reports the answ
     assert.equal(api.calls.length, 0);
   });
 });
+});
+
+// ---- designation filter: what a job title names --------------------------------
+// One rule feeds the popup, the results page and the workspace. Each test pins
+// a reading a person would give the title, so a change to the rule that reads
+// a deputy as the role itself, or an aide as the executive, fails here.
+const roles = (d) => designationRoles(d).join(' ');
+const eachReads = (list, expected) => { for (const d of list) assert.equal(roles(d), expected, d); };
+
+T('designations: a title names every role it holds', () => {
+  eachReads(['Founder & CEO', 'Co-Founder and CEO'], 'c-level ceo founder');
+  eachReads(['SVP, CTO'], 'c-level cto vp');
+  eachReads(['Whole Time Director & CFO'], 'c-level cfo director');
+  eachReads(['Head of Sales'], 'head');
+  eachReads(['Company Secretary', '', 'Principal Engineer'], 'other');
+  eachReads([null, undefined], 'other');
+});
+
+T('designations: the short forms read as their titles', () => {
+  eachReads(['CTO', 'Chief Technology Officer', 'Chief Technical Officer', 'Chief Technologist', 'Group CTO',
+    'Chief Technology and Digital Officer', 'Chief Technology & Innovation Officer'], 'c-level cto');
+  eachReads(['VP', 'SVP', 'EVP', 'Vice-President', 'Vice President, Sales', 'VP of Engineering'], 'vp');
+  for (const d of ['MD', 'MD & CEO', 'MD, Consumer Business', 'JMD', 'CMD', 'Managing Director & CEO']) {
+    assert.ok(designationRoles(d).includes('md'), d);
+  }
+  eachReads(['CISO', 'Chief Information Security Officer', 'Chief Security Officer'], 'c-level ciso');
+  eachReads(['Chief Information & Security Officer'], 'c-level cio ciso');
+  eachReads(['CIO', 'Chief Information Officer', 'Chief Investment Officer'], 'c-level cio');
+  eachReads(['CAIO', 'CDO', 'Chief Data Officer', 'Chief Digital Officer'], 'c-level cdo');
+  eachReads(['CHRO', 'Chief Human Resources Officer', 'Chief People Officer'], 'c-level chro');
+  eachReads(['CMO'], 'c-level cmo');
+  eachReads(['COO', 'Chief Operations Officer'], 'c-level coo');
+  eachReads(['CFO'], 'c-level cfo');
+});
+
+T('designations: a second-in-command is not at the top of the role', () => {
+  eachReads(['Deputy CTO', 'Deputy CFO', 'Deputy CRO', 'Deputy Chief Technology Officer', 'Assistant Chief Financial Officer',
+    'Assistant Vice President', 'Associate Vice President', 'AVP', 'Associate Director', 'Assistant Director', 'Deputy Director',
+    'Deputy General Manager', 'Assistant General Manager', 'DGM'], 'other');
+  // An acting, interim or shared head is at the top of it.
+  eachReads(['Interim CEO', 'Acting CEO', 'Co-CEO'], 'c-level ceo');
+  eachReads(['Acting CTO'], 'c-level cto');
+  // A role someone has left is not one they hold.
+  eachReads(['Former CEO', 'Ex-CTO', 'Former Managing Director', 'Previous CTO, now advisor'], 'other');
+});
+
+T('designations: a title that supports an executive does not hold their job', () => {
+  eachReads(['Executive Assistant to the CEO', 'Executive Assistant', 'Chief of Staff', 'Chief of Staff to the CEO',
+    "CEO's Office", "Chief of Staff, Founder's Office"], 'other');
+  // …but the job it does name is kept.
+  eachReads(['Strategy Lead, Office of the CEO', "Office Manager, CEO's Office"], 'manager');
+});
+
+T('designations: a chief of a craft or a function is not a chief officer', () => {
+  eachReads(['Chief Engineer', 'Chief Architect', 'Chief Data Scientist', 'Chief Counsel', 'Chief Audit Executive',
+    'Editor-in-Chief', 'Founding Engineer'], 'other');
+  eachReads(['Chief General Manager', 'CGM'], 'gm');
+  eachReads(['Chief Manager'], 'manager');
+  // The other chiefs are C-level, under the entry that does not guess which.
+  // "CPO" is among them: it is as often procurement or people as product.
+  eachReads(['Chief Medical Officer', 'Chief Legal Officer', 'Chief Strategy Officer', 'Chief Compliance Officer',
+    'Chief Growth Officer', 'Chief Customer Officer', 'CPO', 'CCO', 'CRO', 'CSO', 'CLO'], 'c-level other-c');
+  eachReads(['Chief Product Officer'], 'c-level cpo');
+});
+
+T('designations: an owner of a product is not an owner of the company', () => {
+  eachReads(['Product Owner', 'Business Owner, Cards', 'Project Owner'], 'other');
+  eachReads(['Owner', 'Co-Owner', 'Proprietor', 'Managing Partner', 'General Partner', 'Partner'], 'owner');
+  eachReads(['Partner Development Manager', 'Product Manager', 'Portfolio Manager', 'Team Lead'], 'manager');
+  eachReads(['Owner & CEO'], 'c-level ceo owner');
+  eachReads(['General Manager', 'GM', 'GM – Sales', 'General Manager Finance'], 'gm');
+});
+
+T('designations: seats on the board are kept apart from the managers', () => {
+  eachReads(['Independent Director', 'Non-Executive Director', 'Nominee Director', 'Board Member', 'Lead Independent Director',
+    'Non-Executive Director & Chair, Audit Committee'], 'board');
+  eachReads(['Director', 'Executive Director', 'Director of Product', 'Whole-time Director'], 'director');
+  eachReads(['Chairman', 'Chairperson', 'Chair of the Board', 'Chair', 'Co-Chair', 'Non-Executive Chairman'], 'president');
+  eachReads(['President & CEO', 'Chairman & CEO'], 'c-level ceo president');
+  // A vice chairman is not the chairman, and a committee chair not the board's.
+  eachReads(['Vice Chairman', 'Vice Chair', 'Chair, Audit Committee'], 'other');
+  eachReads(['Vice Chairman & Managing Director'], 'md');
+});
+
+T('designations: case, spacing and punctuation change nothing', () => {
+  eachReads(['cTo', '  chief   technology   officer  '], 'c-level cto');
+  eachReads(['Cofounder', 'Co Founder'], 'founder');
+  assert.equal(roleLabel('cto'), 'CTO');
+  assert.equal(roleLabel('c-level'), 'Any C-level');
+  assert.equal(roleLabel('other'), 'Other titles');
+  assert.equal(roleLabel('no-such-role'), '');
+});
+
+T('designations: the list offers only the roles present, with how many name each', () => {
+  const people = [
+    { designation: 'Chief Technology Officer' }, { designation: 'Founder & CEO' },
+    { designation: 'VP of Engineering' }, { designation: 'Company Secretary' }, { designation: '' }
+  ];
+  assert.deepEqual(roleOptions(people), {
+    total: 5,
+    groups: [
+      { id: 'c', label: 'C-level', roles: [
+        { id: 'c-level', label: 'Any C-level', count: 2 }, { id: 'ceo', label: 'CEO', count: 1 }, { id: 'cto', label: 'CTO', count: 1 }] },
+      { id: 'f', label: 'Founders & owners', roles: [{ id: 'founder', label: 'Founder / Co-founder', count: 1 }] },
+      { id: 'l', label: 'Leadership', roles: [{ id: 'vp', label: 'Vice President', count: 1 }] },
+      { id: 'o', label: 'Other', roles: [{ id: 'other', label: 'Other titles', count: 2 }] }
+    ]
+  });
+  // A title that names several roles counts in each, so "Any C-level" (2) is
+  // one founder and one CTO — not a third person.
+  assert.deepEqual(roleOptions([]), { total: 0, groups: [] });
+  assert.deepEqual(roleOptions(null), { total: 0, groups: [] });
+  const ids = roleOptions(people).groups.flatMap(g => g.roles.map(r => r.id));
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+T('designations: a search that is a role finds the role however it is spelled', () => {
+  assert.equal(roleForSearch('CTO'), 'cto');
+  assert.equal(roleForSearch('  chief   technology  officer '), 'cto');
+  assert.equal(roleForSearch('Vice President'), 'vp');
+  assert.equal(roleForSearch('c-suite'), 'c-level');
+  assert.equal(roleForSearch('Sales'), '');
+  assert.equal(roleForSearch(''), '');
+  const acme = { name: 'Acme Corp', industry: 'Software' };
+  const cto = { kind: 'person', comp: acme, p: { name: 'Jane Doe', designation: 'Chief Technology Officer', cat: 'Engineering' } };
+  const vp = { kind: 'person', comp: acme, p: { name: 'José García', designation: 'VP of Engineering', cat: 'Engineering' } };
+  assert.equal(rowMatches(cto, 'all', 'cto', ''), true);
+  assert.equal(rowMatches(vp, 'all', 'cto', ''), false);
+  // A search that is not a role keeps matching letters — name, designation,
+  // company, industry — and nothing else.
+  assert.equal(rowMatches(cto, 'all', 'technology', ''), true);
+  assert.equal(rowMatches(vp, 'all', 'engineering', ''), true);
+  assert.equal(rowMatches(vp, 'all', 'acme', ''), true);
+  assert.equal(rowMatches(cto, 'all', 'marketing', ''), false);
+  assert.equal(rowMatches(cto, 'all', 'lupin', ''), false);
+});
+
+T('designations: the chip, the designation and the search all have to hold', () => {
+  const acme = { name: 'Acme Corp', industry: 'Software' };
+  const cto = { kind: 'person', comp: acme, p: { name: 'Jane Doe', designation: 'CTO', cat: 'Engineering' } };
+  const founder = { kind: 'person', comp: acme, p: { name: 'A B', designation: 'Founder & CEO', cat: 'C-Suite', urlVerified: true } };
+  const review = { kind: 'review', comp: acme, p: null };
+  assert.equal(rowMatches(cto, 'Engineering', '', 'cto'), true);
+  assert.equal(rowMatches(cto, 'Product', '', 'cto'), false);
+  assert.equal(rowMatches(cto, 'Engineering', '', 'founder'), false);
+  assert.equal(rowMatches(founder, 'all', '', 'founder'), true);
+  assert.equal(rowMatches(founder, 'all', '', 'cto'), false);
+  assert.equal(rowMatches(founder, 'all', '', 'c-level'), true);
+  assert.equal(rowMatches(founder, 'C-Suite', 'acme', 'ceo'), true);
+  assert.equal(rowMatches(founder, 'C-Suite', 'lupin', 'ceo'), false);
+  // A designation lists people: a company with nobody to export stays out of it.
+  assert.equal(rowMatches(review, 'all', '', ''), true);
+  assert.equal(rowMatches(review, 'all', '', 'cto'), false);
+  assert.equal(rowMatches(review, 'review', '', ''), true);
+  // The "Unverified" chip and a designation combine.
+  assert.equal(rowMatches(cto, 'unverified', '', 'cto'), true);
+  assert.equal(rowMatches(founder, 'unverified', '', 'ceo'), false);
+  assert.equal(hasRole(cto.p, ''), true);
+  assert.equal(hasRole(null, 'cto'), false);
+});
+
+T('designations: what the table says when the filters leave nobody', () => {
+  assert.equal(filterName('review'), 'Needs review');
+  assert.equal(filterName('unverified'), 'Unverified');
+  assert.equal(filterName('Product'), 'Product');
+  assert.equal(noMatchNote('all', '', ''), 'Nobody to show yet.');
+  assert.equal(noMatchNote('all', 'zoho', ''), 'Nobody matches the search "zoho". To see more, clear the search box.');
+  assert.equal(noMatchNote('Product', '', ''), 'Nobody matches "Product". To see more, choose "All".');
+  assert.equal(noMatchNote('unverified', '', ''), 'Nobody matches "Unverified". To see more, choose "All".');
+  assert.equal(noMatchNote('all', '', 'cto'), 'Nobody matches the designation "CTO". To see more, choose "All designations".');
+  assert.equal(noMatchNote('all', '', 'c-level'), 'Nobody matches the designation "Any C-level". To see more, choose "All designations".');
+  assert.equal(noMatchNote('Product', 'zoho', 'cto'),
+    'Nobody matches "Product", the search "zoho" and the designation "CTO". To see more, choose "All", clear the search box or choose "All designations".');
+  // A company that needs a review is never a row, so that view says how many
+  // there are instead of "nobody matches" — under the chip, or with nothing
+  // else on.
+  assert.equal(noMatchNote('review', '', '', 1),
+    '1 company needs a review before anyone can be exported — Troubleshoot lists each one with its reason.');
+  assert.equal(noMatchNote('all', '', '', 3),
+    '3 companies need a review before anyone can be exported — Troubleshoot lists each one with its reason.');
+  // A search on the full view narrows first: then it is the search that matched nobody.
+  assert.equal(noMatchNote('all', 'zoho', '', 3), 'Nobody matches the search "zoho". To see more, clear the search box.');
+  assert.equal(noMatchNote('review', 'zoho', '', 0),
+    'Nobody matches "Needs review" and the search "zoho". To see more, choose "All" or clear the search box.');
+});
+
+T('role list: the select offers what is present, keeps the chosen role and lets a vanished one go', () => {
+  // The little DOM the builder needs, so the test runs in plain Node.
+  const el = (tag) => {
+    const e = {
+      tag, children: [], value: '', label: '', text: '', classes: new Set(),
+      classList: { toggle(c, on) { if (on) e.classes.add(c); else e.classes.delete(c); } },
+      appendChild(c) { e.children.push(c); return c; },
+      set textContent(v) { if (v === '') e.children = []; else e.text = v; },
+      get textContent() { return e.children.length ? e.children.map(c => c.textContent).join('') : e.text; }
+    };
+    return e;
+  };
+  const oldDocument = globalThis.document;
+  const hadDocument = 'document' in globalThis;
+  globalThis.document = { createElement: el, createDocumentFragment: () => el('#fragment') };
+  try {
+    const people = [{ designation: 'CTO' }, { designation: 'Founder & CEO' }, null];
+    const select = el('select');
+    select.appendChild(el('option')); // the one option the page ships with
+    const shown = () => select.children[0].children.map(g =>
+      g.tag === 'optgroup' ? g.label + ': ' + g.children.map(o => o.textContent).join(' | ') : g.textContent);
+
+    assert.equal(fillRoleSelect(select, people, ''), '');
+    assert.deepEqual(shown(), [
+      'All designations (2)',
+      'C-level: Any C-level (2) | CEO (1) | CTO (1)',
+      'Founders & owners: Founder / Co-founder (1)'
+    ]);
+    assert.equal(select.value, '');
+    assert.equal(select.classes.has('on'), false);
+    // A chosen role stays chosen while someone on screen still names it…
+    assert.equal(fillRoleSelect(select, people, 'cto'), 'cto');
+    assert.equal(select.value, 'cto');
+    assert.equal(select.classes.has('on'), true);
+    // …and is let go when the last person who named it is gone.
+    assert.equal(fillRoleSelect(select, [{ designation: 'Founder & CEO' }], 'cto'), '');
+    assert.equal(select.value, '');
+    assert.equal(select.classes.has('on'), false);
+    // Nobody on screen: nothing to offer, and the list says just that.
+    fillRoleSelect(select, [], '');
+    assert.deepEqual(shown(), ['All designations']);
+    // A missing select is not an error; the page has nothing to fill.
+    assert.equal(fillRoleSelect(null, people, 'ceo'), 'ceo');
+  } finally {
+    if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+  }
 });
 
 // ---- v1.4.1 ESM link check (reproduces Chrome "status code: 15") ----
