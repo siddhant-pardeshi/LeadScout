@@ -133,7 +133,13 @@
         <button class="chip" data-f="unverified">⚠ Unverified</button>
         <button class="chip" data-f="review">Needs review</button>
       </div>
-      <input id="resSearch" class="text-input" type="search" placeholder="Search name, designation, company…">
+      <div class="filter-tools">
+        <select id="resRole" class="role-select" aria-label="Filter by designation"
+          title="Show only the people whose designation names this role">
+          <option value="">All designations</option>
+        </select>
+        <input id="resSearch" class="text-input" type="search" placeholder="Search name, designation, company…">
+      </div>
       <div class="table-wrap">
         <table class="res-table">
           <thead>

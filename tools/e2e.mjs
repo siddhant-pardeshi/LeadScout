@@ -453,6 +453,26 @@ const closePanel = `(() => { document.dispatchEvent(new KeyboardEvent('keydown',
 const pickFilter = (name) => `(() => { const c = [...document.querySelectorAll('#filterRow .chip')].find(x => x.dataset.f === ${JSON.stringify(name)}); if (!c) return false; c.click(); return true; })()`;
 const activeFilter = `((document.querySelector('#filterRow .chip.active') || {}).dataset || {}).f || ''`;
 
+/** The designation list on a page ("resRole" on the popup and the results page, "role" in the workspace). */
+const roleList = `(() => {
+  const s = document.getElementById('resRole') || document.getElementById('role');
+  if (!s) return null;
+  const text = (el) => el.textContent.replace(/\\s+/g, ' ').trim();
+  return {
+    chosen: s.value, lit: s.classList.contains('on'), ariaLabel: s.getAttribute('aria-label'),
+    entries: [...s.children].map(g => g.tagName === 'OPTGROUP'
+      ? g.label + ': ' + [...g.children].map(text).join(' | ') : text(g))
+  };
+})()`;
+
+/** Choose a role the way the change reaches the page: set the value, fire "change". */
+const pickRole = (id, value) => `(() => { const s = document.getElementById(${JSON.stringify(id)}); if (!s) return false;
+  s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value === ${JSON.stringify(value)}; })()`;
+
+/** Type into a search box: set the text, fire "input". */
+const typeSearch = (id, text) => `(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false;
+  el.value = ${JSON.stringify(text)}; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`;
+
 /** The last cell of every person row: its text, its link (if any) and its tooltip. */
 const linkedinCells = `(() => [...document.querySelectorAll('.res-table tbody tr')].map(tr => {
   const td = tr.lastElementChild;
@@ -673,6 +693,79 @@ try {
     afterFix.active === 'all' && afterFix.stillWarned === false, JSON.stringify(afterFix));
   await popup.eval(closePanel);
 
+  // ---- the designation list: pick a role, and the table and the CSV follow ----
+  // Old Hand ("Former CEO") is a possibly-past role, so the list never offers CEO.
+  const list = await popup.eval(roleList);
+  const roleEntries = [
+    'All designations (4)',
+    'C-level: Any C-level (1) | CTO (1)',
+    'Leadership: Managing Director (1) | Vice President (1) | Head of a function (1)'
+  ];
+  check('popup: the designation list offers exactly the roles on screen, grouped and counted',
+    !!list && same(list.entries, roleEntries), JSON.stringify(list));
+  check('popup: the list is named for assistive technology', !!list && list.ariaLabel === 'Filter by designation', JSON.stringify(list));
+  check('popup: choosing "CTO" takes', await popup.eval(pickRole('resRole', 'cto')));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: with "CTO" chosen the table holds only the CTO', s.rows.length === 1 && s.rows[0][0] === 'Jane', JSON.stringify(s.rows));
+  const lit = await popup.eval(roleList);
+  check('popup: the list shows the chosen role as on', lit.chosen === 'cto' && lit.lit === true, JSON.stringify(lit));
+  await popup.eval("document.getElementById('cardResults').scrollIntoView({ block: 'start' })");
+  await sleep(250);
+  await popup.shot(join(qaDir, 'e2e-popup-role.png'));
+  await popup.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await popup.eval('window.__t');
+  check('popup: with "CTO" chosen, Download CSV writes one file', t.downloads.length === 3, JSON.stringify(t.filenames));
+  if (t.downloads[2]) await verifyCsv('popup download with the CTO designation', t.downloads[2], [EXPECTED_ROWS[0]]);
+  await popup.eval(click('btnTroubleshootTop'));
+  await sleep(900);
+  const roleFinding = await popup.eval(findingText('filter'));
+  check('popup: with a designation chosen, Troubleshoot names it in the explanation of the smaller CSV',
+    !!roleFinding && /the designation "CTO"/.test(roleFinding.text) && /contain 1 of 4 people/.test(roleFinding.text) &&
+    roleFinding.fix === 'reset-filters', JSON.stringify(roleFinding));
+  await popup.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="filter"] [data-fix]'); if (b) b.click(); return true; })()`);
+  await sleep(1300); // the panel checks again by itself after a fix
+  const afterRoleFix = await popup.eval(roleList);
+  s = await popup.eval(tableState);
+  check('popup: "Show everything again" clears the designation too, and the four people are back',
+    afterRoleFix.chosen === '' && afterRoleFix.lit === false && s.rows.length === 4, JSON.stringify(afterRoleFix) + ' rows ' + s.rows.length);
+  await popup.eval(closePanel);
+
+  // The search box finds a role however the title spells it.
+  await popup.eval(typeSearch('resSearch', 'vice president'));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: typing "vice president" finds "VP of Engineering", which has none of those letters',
+    s.rows.length === 1 && s.rows[0][0] === 'José', JSON.stringify(s.rows));
+  await popup.eval(typeSearch('resSearch', 'nobodybythisname'));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: a search that matches nobody is said in the table, not left blank',
+    s.rows.length === 1 && s.rows[0].length === 1 && /^Nobody matches the search "nobodybythisname"\. To see more, clear the search box\.$/.test(s.rows[0][0]),
+    JSON.stringify(s.rows));
+  await popup.eval(typeSearch('resSearch', ''));
+
+  // A chip and a designation combine; when they leave nobody, both are named.
+  await popup.eval(pickRole('resRole', 'c-level'));
+  await popup.eval(pickFilter('Product'));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: a chip and a designation combine, and an empty table names both',
+    s.rows.length === 1 && s.rows[0].length === 1 &&
+    /^Nobody matches "Product" and the designation "Any C-level"\. To see more, choose "All" or choose "All designations"\./.test(s.rows[0][0]),
+    JSON.stringify(s.rows));
+  // "Needs review" lists companies and a designation lists people: choosing it lets the designation go.
+  await popup.eval(pickFilter('review'));
+  await sleep(250);
+  const reviewView = await popup.eval(`(() => ({ role: (document.getElementById('resRole') || {}).value,
+    rows: [...document.querySelectorAll('.res-table tbody tr')].map(tr => tr.textContent.replace(/\\s+/g, ' ').trim()) }))()`);
+  check('popup: the "Needs review" view lets the designation go, and says how many companies need a review',
+    reviewView.role === '' && reviewView.rows.length === 1 && /^1 company needs a review before anyone can be exported/.test(reviewView.rows[0]),
+    JSON.stringify(reviewView));
+  await popup.eval(pickFilter('all'));
+  await sleep(250);
+
   // ---- when nothing can be exported: no file, and the reason on screen ----
   const stuckJob = JSON.parse(JSON.stringify(SEED_JOB));
   for (const c of stuckJob.results) for (const p of c.people || []) p.currentEmployer = 'review-past';
@@ -737,6 +830,35 @@ try {
   check('results: Troubleshoot opens and passes the export check on this page too',
     !!resultsPanel && /Everything checks out/.test(resultsPanel.headline) && resultsPanel.findings.includes('export:ok'),
     JSON.stringify(resultsPanel));
+  await results.eval(closePanel);
+
+  // ---- the designation list on this page: the same list, the same rule ----
+  const rlist = await results.eval(roleList);
+  check('results: the designation list is the same as the popup\'s, for the same people',
+    !!rlist && same(rlist.entries, roleEntries), JSON.stringify(rlist));
+  check('results: choosing "Head of a function" takes', await results.eval(pickRole('resRole', 'head')));
+  await sleep(300);
+  s = await results.eval(tableState);
+  check('results: with "Head of a function" chosen the table holds only Bad Link',
+    s.rows.length === 1 && s.rows[0][0] === 'Bad', JSON.stringify(s.rows));
+  await results.shot(join(qaDir, 'e2e-results-role.png'));
+  await results.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await results.eval('window.__t');
+  check('results: with the designation chosen, Download CSV writes only that person',
+    t.downloads.length === 2 && same(parseCsv(t.downloads[1]).slice(1), [EXPECTED_ROWS[2]]), JSON.stringify(t.filenames));
+  await results.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const rFinding = await results.eval(findingText('filter'));
+  check('results: Troubleshoot names the designation and offers to show everything again',
+    !!rFinding && /the designation "Head of a function"/.test(rFinding.text) && rFinding.fix === 'reset-filters',
+    JSON.stringify(rFinding));
+  await results.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="filter"] [data-fix]'); if (b) b.click(); return true; })()`);
+  await sleep(1300); // the panel checks again by itself after a fix
+  const rAfter = await results.eval(roleList);
+  s = await results.eval(tableState);
+  check('results: "Show everything again" clears the designation, and the four people are back',
+    rAfter.chosen === '' && rAfter.lit === false && s.rows.length === 4, JSON.stringify(rAfter) + ' rows ' + s.rows.length);
   await results.eval(closePanel);
 
   // ---- the lookup control follows the job in storage, without a reload ----
@@ -989,6 +1111,46 @@ try {
   check('side panel: CSV produces one file', t.downloads.length === 1 && /\.csv$/.test(t.filenames[0] || ''),
     JSON.stringify(t) + '\ntoast: ' + (await panel.eval('document.getElementById("toast").textContent')));
   if (t.downloads[0]) await verifyCsv('side panel download', t.downloads[0], EXPECTED_WORKSPACE_ROWS);
+
+  // ---- the designation list in the workspace: rows on screen, and the CSV, follow it ----
+  const plist = await panel.eval(roleList);
+  check('side panel: the designation list offers the roles in the workspace rows',
+    !!plist && same(plist.entries, ['All designations (2)', 'C-level: Any C-level (1) | CTO (1)', 'Leadership: Head of a function (1)']),
+    JSON.stringify(plist));
+  check('side panel: choosing "CTO" takes', await panel.eval(pickRole('role', 'cto')));
+  await sleep(300);
+  const prows = await panel.eval(`(() => ({ names: [...document.querySelectorAll('tbody tr')].map(tr => tr.children[0].textContent.trim()),
+    lit: document.getElementById('role').classList.contains('on') }))()`);
+  check('side panel: with "CTO" chosen only Asha Shah is on screen, and the list is lit',
+    same(prows, { names: ['Asha'], lit: true }), JSON.stringify(prows));
+  await panel.shot(join(qaDir, 'e2e-sidepanel-role.png'));
+  await panel.eval(click('btnCsv'));
+  await sleep(400);
+  t = await panel.eval('window.__t');
+  check('side panel: the CSV follows the designation',
+    t.downloads.length === 2 && same(parseCsv(t.downloads[1]).slice(1), [EXPECTED_WORKSPACE_ROWS[0]]), JSON.stringify(t.filenames));
+  // Together with the filter box it can leave nobody; that is said, with the way back.
+  await panel.eval(typeSearch('search', 'lupin'));
+  await sleep(300);
+  const pnone = await panel.eval(`(() => { const e = document.getElementById('empty');
+    return { rows: document.querySelectorAll('tbody tr').length, shown: e.style.display !== 'none',
+      text: e.textContent.replace(/\\s+/g, ' ').trim() }; })()`);
+  check('side panel: when the designation and the filter box leave nobody, it says so and how to get back',
+    pnone.rows === 0 && pnone.shown && /Choose "All designations" and clear the filter box to see all 2 rows\./.test(pnone.text),
+    JSON.stringify(pnone));
+  await panel.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const pFinding = await panel.eval(findingText('filter'));
+  check('side panel: Troubleshoot names the filter box and the designation',
+    !!pFinding && /the search "lupin" and the designation "CTO"/.test(pFinding.text) && pFinding.fix === 'reset-filters',
+    JSON.stringify(pFinding));
+  await panel.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="filter"] [data-fix]'); if (b) b.click(); return true; })()`);
+  await sleep(1300); // the panel checks again by itself after a fix
+  const pAfter = await panel.eval(`(() => ({ rows: document.querySelectorAll('tbody tr').length,
+    chosen: document.getElementById('role').value, q: document.getElementById('search').value }))()`);
+  check('side panel: "Show everything again" clears the designation and the filter box',
+    same(pAfter, { rows: 2, chosen: '', q: '' }), JSON.stringify(pAfter));
+  await panel.eval(closePanel);
 
   // Deleting a row must still work now that there is no actions column.
   await panel.eval(`(() => { const b = document.querySelector('tbody tr .rowdel'); if (!b) return false; b.click(); return true; })()`);

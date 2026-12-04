@@ -4,20 +4,22 @@
 // with each cell reading the way the file does. It shares its row order and
 // its cell values with the exporter, so the page cannot drift from the file.
 
-import { DEFAULT_SETTINGS, buildCSV, exportRowCount, splitProspectName, exportablePeople,
+import { DEFAULT_SETTINGS, buildCSV, exportRowCount, splitProspectName, exportablePeople, CRM_EXPORT_HEADERS,
   linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
 import { activeSearchProvider } from './lib/search.js';
+import { rowMatches, roleLabel, noMatchNote } from './lib/designations.js';
+import { fillRoleSelect } from './lib/role-select.js';
 import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
 
-import { installGuard, on, onInput, missingBindings } from './lib/ui-guard.js';
+import { installGuard, on, onInput, onChange, missingBindings } from './lib/ui-guard.js';
 installGuard('results');
 const $ = (id) => document.getElementById(id);
 let pageSettings = { fillMissing: false };
 
 let job = null;
-const ui = { filter: 'all', search: '', pollTimer: null };
+const ui = { filter: 'all', search: '', role: '', pollTimer: null };
 
 function toast(msg, ms = 1800) {
   const t = $('toast');
@@ -100,24 +102,6 @@ function flattenRows() {
     for (const p of people) rows.push({ comp: comp, p: p, kind: 'person' });
   }
   return rows;
-}
-
-function rowMatches(r, filter, search) {
-  const cat = r.p ? r.p.cat : 'review';
-  if (filter === 'unverified') {
-    if (r.kind !== 'person') return false;
-    if (r.p.urlVerified || r.p.sourceType === 'official') return false;
-  } else if (filter === 'review') {
-    if (r.kind !== 'review') return false;
-  } else if (filter !== 'all') {
-    if (r.kind !== 'person' || cat !== filter) return false;
-  }
-  if (search) {
-    const hay = ((r.p ? r.p.name + ' ' + r.p.designation : '') +
-      ' ' + r.comp.name + ' ' + r.comp.industry).toLowerCase();
-    if (hay.indexOf(search.toLowerCase()) === -1) return false;
-  }
-  return true;
 }
 
 function tdText(text, cls) {
@@ -259,8 +243,11 @@ function render(force) {
     peopleCount + ' people · ' + verifiedCount + ' verified · ' +
     compCount + ' companies' + status;
   renderFindMissing();
+  // The designation list is built from everyone on screen; a role that nobody
+  // on screen names any more is let go here.
+  ui.role = fillRoleSelect($('resRole'), rows.map(r => r.p), ui.role);
 
-  const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search));
+  const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search, ui.role));
   const capped = visible.slice(0, 2000);
   const frag = document.createDocumentFragment();
 
@@ -319,6 +306,16 @@ function render(force) {
     frag.appendChild(tr);
   }
 
+  // An empty table is a stated outcome, not a blank one.
+  if (!frag.childNodes.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = CRM_EXPORT_HEADERS.length;
+    td.className = 'res-empty';
+    td.textContent = noMatchNote(ui.filter, ui.search, ui.role, visible.filter(r => r.kind === 'review').length);
+    tr.appendChild(td);
+    frag.appendChild(tr);
+  }
   $('resBody').replaceChildren(frag);
   $('truncateNote').textContent = visible.length > capped.length
     ? ('Showing ' + capped.length + ' of ' + visible.length + ' rows — refine filters or export for the full set.')
@@ -348,14 +345,15 @@ function exportTargets() {
 }
 
 /**
- * When a filter chip or the search box is active, an export writes only the
- * rows in view (grouped back by company). Otherwise it writes everything.
+ * When a filter chip, the designation list or the search box is active, an
+ * export writes only the rows in view (grouped back by company). Otherwise it
+ * writes everything.
  */
 function filteredExportComps() {
   const comps = exportTargets();
-  const filtering = (ui.filter !== 'all') || !!ui.search;
+  const filtering = (ui.filter !== 'all') || !!ui.search || !!ui.role;
   if (!filtering) return comps;
-  const rows = flattenRows().filter(r => r.comp.status === 'done' && rowMatches(r, ui.filter, ui.search));
+  const rows = flattenRows().filter(r => r.comp.status === 'done' && rowMatches(r, ui.filter, ui.search, ui.role));
   const map = new Map();
   for (const r of rows) {
     const existing = map.get(r.comp.id);
@@ -439,7 +437,7 @@ async function gatherFacts() {
     guardError: (document.getElementById('ls-guard-banner') || {}).textContent || '',
     missingBindings: missingBindings(),
     job: job,
-    ui: { filter: ui.filter, search: ui.search },
+    ui: { filter: ui.filter, search: ui.search, role: roleLabel(ui.role) },
     comps: filteredExportComps(),
     allResults: (job && job.results) || [],
     settings: {
@@ -457,17 +455,24 @@ async function gatherFacts() {
 }
 
 function resetFilters() {
-  ui.filter = 'all';
+  setFilterChip('all');
   ui.search = '';
+  ui.role = '';
   const search = $('resSearch');
   if (search) search.value = '';
-  const row = $('filterRow');
-  if (row) {
-    for (const chip of row.querySelectorAll('.chip')) {
-      chip.classList.toggle('active', chip.dataset.f === 'all');
-    }
-  }
+  const role = $('resRole');
+  if (role) { role.value = ''; role.classList.remove('on'); }
   render(true);
+}
+
+/** Lights the chip for `filter` and makes it the active one. */
+function setFilterChip(filter) {
+  ui.filter = filter;
+  const row = $('filterRow');
+  if (!row) return;
+  for (const chip of row.querySelectorAll('.chip')) {
+    chip.classList.toggle('active', chip.dataset.f === filter);
+  }
 }
 
 /**
@@ -536,10 +541,20 @@ function wire() {
   on('filterRow', (ev) => {
     const chip = ev.target.closest('.chip');
     if (!chip) return;
-    const chips = $('filterRow').children;
-    for (const c of chips) c.classList.remove('active');
-    chip.classList.add('active');
-    ui.filter = chip.dataset.f;
+    // "Needs review" lists companies, and a designation lists people: the two
+    // cannot be in view at once, so choosing one lets the other go.
+    if (chip.dataset.f === 'review' && ui.role) {
+      ui.role = '';
+      $('resRole').value = '';
+      $('resRole').classList.remove('on');
+    }
+    setFilterChip(chip.dataset.f);
+    render(true);
+  });
+  onChange('resRole', () => {
+    ui.role = $('resRole').value;
+    $('resRole').classList.toggle('on', !!ui.role);
+    if (ui.role && ui.filter === 'review') setFilterChip('all');
     render(true);
   });
   onInput('resSearch', () => {

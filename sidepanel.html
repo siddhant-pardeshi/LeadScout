@@ -34,9 +34,13 @@
     <span id="chipRows" class="chip">Rows <b>0</b></span>
     <span id="chipMissing" class="chip">Missing LinkedIn <b>0</b></span>
     <span id="chipSource" class="chip">Source <b>—</b></span>
-    <label class="search">
+    <div class="search">
+      <select id="role" class="role" aria-label="Filter by designation"
+        title="Show only the rows whose designation names this role">
+        <option value="">All designations</option>
+      </select>
       <input id="search" type="search" placeholder="Filter rows…" aria-label="Filter rows">
-    </label>
+    </div>
   </div>
 
   <div id="progress" class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
