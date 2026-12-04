@@ -91,6 +91,10 @@ for (let match = [...svg.matchAll(ANIMATION)].pop(); match; match = [...svg.matc
   removed++;
 }
 
+// An animation taken out of the picture leaves its indentation behind on a
+// line of its own: those lines are now empty, so they carry nothing.
+svg = svg.replace(/^[ \t]+$/gm, '');
+
 // The still has no clock: say so where the file describes itself.
 svg = svg.replace(/<desc id="hero-desc">[\s\S]*?<\/desc>/,
   '<desc id="hero-desc">The same demonstration as the animated hero, standing still: three companies researched, ' +
