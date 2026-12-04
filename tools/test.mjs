@@ -9,7 +9,7 @@ import {
   officialLeadershipCandidate, inferWebsiteFromSerp, officialPageCandidate, classifyOutcome,
   domainMatchesCompany, websiteCandidates, companyFactsFromPage, resolveTargets, countryFromSerp,
   linkedinUrlForExport, isLinkedInProfile, findMissingView, findMissingNote, findMissingOutcome,
-  blankProfileReason, lookupSummaryText, lookupTitleText
+  blankProfileReason, foundByLabel, lookupSummaryText, lookupTitleText
 } from '../lib/parse.js';
 import {
   RECORD_FIELDS, RESOLVE_STATUS, emptyRecord, normalizeRecord, recordKey, mergeRecords,
@@ -25,6 +25,10 @@ import {
   KEY_PROVIDERS, emptyKeyMeta, normalizeKeyMeta, isDateStr, localDateStr,
   daysLeft, keyStatus, fmtDate, maskKey
 } from '../lib/keys.js';
+import {
+  SEARCH_PROVIDERS, SEARCH_TEST_QUERY, activeSearchProvider, searchRequest,
+  readSearchAnswer, searchTestOutcome
+} from '../lib/search.js';
 
 let passed = 0, failed = 0;
 function T(name, fn) {
@@ -1525,9 +1529,15 @@ T('diagnose: a sparse LinkedIn column names the real cause', () => {
   const stoppedBy = (reason) => withResults([company('Acme Corp', [person('A B')],
     { discovery: { resolve: { attempts: 2, resolved: 0, state: 'blocked', reason } } })]);
   f = findingOf(diagnose(stoppedBy('unrelated')), 'col-linkedin');
-  assert.match(f.title, /unrelated results/);
+  assert.match(f.title, /Bing is limiting searches from this network/);
   assert.match(f.detail, /nothing to do with the names being searched[\s\S]*stopped after 2 attempts \(0 profiles\)/);
-  assert.equal(f.fix, 'find-missing');
+  // Without a search key a second press cannot get past a network Bing is
+  // limiting, so the fix leads to the key instead.
+  assert.equal(f.fix, 'open-settings');
+  assert.match(f.detail, /A free profile search key makes the lookup independent of Bing/);
+  // With a key saved, the lookup is not stopped by Bing: the pass is simply run again.
+  assert.equal(findingOf(diagnose({ ...stoppedBy('unrelated'), settings: { ...facts().settings, searchKey: true } }), 'col-linkedin').fix,
+    'find-missing');
   f = findingOf(diagnose(stoppedBy('error')), 'col-linkedin');
   assert.match(f.title, /Bing could not be read/);
   assert.match(f.detail, /Check that Bing opens in a tab/);
@@ -2045,6 +2055,182 @@ T('company page: a leader named twice keeps the card that carries the link', () 
   assert.equal(out.candidates[0].profileUrl, PROFILE);
 });
 
+// ---- profile search key: what the lookup asks before Bing ----------------------
+// Answers below are in the two providers' documented shapes: Serper's `organic`
+// list and Brave's `web.results`. Only the network is stood in for.
+
+const withKeys = (keys, extra = {}) =>
+  ({ ...DEFAULT_SETTINGS, keys: { ...DEFAULT_SETTINGS.keys, ...keys }, ...extra });
+const serperAnswer = (organic) => ({ searchParameters: { q: 'x', type: 'search' }, organic });
+const braveAnswer = (results) => ({ query: { original: 'x' }, web: { results, type: 'SearchResults' } });
+
+T('search key: with no key saved the lookup reads Bing alone', () => {
+  assert.equal(activeSearchProvider(withKeys({})), '');
+  assert.equal(activeSearchProvider(DEFAULT_SETTINGS), '');
+  assert.equal(activeSearchProvider(null), '');
+});
+
+T('search key: a saved key is used, whichever row it was saved in', () => {
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k' })), 'serper');
+  assert.equal(activeSearchProvider(withKeys({ brave: 'k' })), 'brave', 'saved in the other row');
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k', brave: 'k' })), 'serper', 'the chosen one');
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k', brave: 'k' }, { searchProvider: 'brave' })), 'brave');
+  // "Bing only" is honoured, even with a key saved.
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k' }, { searchProvider: 'bing' })), '');
+});
+
+T('search key: the key travels in a header, never in the address', () => {
+  const serper = searchRequest('serper', 's3cr3t-key', 'site:linkedin.com/in "A B"');
+  assert.equal(serper.url, SEARCH_PROVIDERS.serper.endpoint);
+  assert.equal(serper.init.method, 'POST');
+  assert.equal(serper.init.headers['X-API-KEY'], 's3cr3t-key');
+  assert.deepEqual(JSON.parse(serper.init.body), { q: 'site:linkedin.com/in "A B"', num: 10 });
+
+  const brave = searchRequest('brave', 'tok-en', 'site:linkedin.com/in "A B"', { count: 7 });
+  assert.equal(brave.init.method, 'GET');
+  assert.equal(brave.init.headers['X-Subscription-Token'], 'tok-en');
+  const url = new URL(brave.url);
+  assert.equal(url.origin + url.pathname, SEARCH_PROVIDERS.brave.endpoint);
+  assert.equal(url.searchParams.get('q'), 'site:linkedin.com/in "A B"');
+  assert.equal(url.searchParams.get('count'), '7');
+  for (const r of [serper, brave]) {
+    assert.ok(!String(r.url).includes('s3cr3t') && !String(r.url).includes('tok-en'), r.url);
+  }
+});
+
+T('search key: a request that cannot be made is refused before any network call', () => {
+  assert.throws(() => searchRequest('serper', '', 'q'), /No Serper key saved/);
+  assert.throws(() => searchRequest('serper', 'k', '  '), /No search query/);
+  assert.throws(() => searchRequest('unknown', 'k', 'q'), /Unknown search provider/);
+  // The two documented public endpoints; no setting can redirect them.
+  assert.deepEqual(Object.values(SEARCH_PROVIDERS).map(p => p.endpoint), [
+    'https://google.serper.dev/search', 'https://api.search.brave.com/res/v1/web/search'
+  ]);
+});
+
+T('search key: each provider\'s answer is read into the one shape the lookup uses', () => {
+  const serper = readSearchAnswer('serper', 200, serperAnswer([
+    { title: 'A B - Chief <b>Financial</b> Officer - Acme | LinkedIn', link: 'https://www.linkedin.com/in/a-b/',
+      snippet: 'Chief Financial Officer at <b>Acme</b>.', position: 1 },
+    { title: 'A B - Wikipedia', link: 'https://en.wikipedia.org/wiki/A_B', snippet: '', position: 2 },
+    { title: '', link: 'https://www.linkedin.com/in/a-b/' }        // the same address again: one result
+  ]));
+  assert.equal(serper.state, 'ok');
+  assert.deepEqual(serper.results, [
+    { title: 'A B - Chief Financial Officer - Acme | LinkedIn', url: 'https://www.linkedin.com/in/a-b/', snippet: 'Chief Financial Officer at Acme.' },
+    { title: 'A B - Wikipedia', url: 'https://en.wikipedia.org/wiki/A_B', snippet: '' }
+  ]);
+  const brave = readSearchAnswer('brave', 200, braveAnswer([
+    { title: 'A B - Acme | LinkedIn', url: 'https://in.linkedin.com/in/a-b', description: 'Chief Financial Officer.' }
+  ]));
+  assert.deepEqual(brave.results,
+    [{ title: 'A B - Acme | LinkedIn', url: 'https://in.linkedin.com/in/a-b', snippet: 'Chief Financial Officer.' }]);
+  // It is the shape the strict matcher reads, so the rule is the same as for Bing.
+  assert.equal(pickProfileResult(serper.results, { firstName: 'A', lastName: 'B', company: 'Acme' }), 'https://www.linkedin.com/in/a-b/');
+  assert.equal(pickProfileResult(serper.results, { firstName: 'A', lastName: 'B', company: 'Other Co' }), '',
+    'a profile at another company is not this person');
+});
+
+T('search key: no results is an answer, and a failure is named for what it is', () => {
+  assert.deepEqual(readSearchAnswer('serper', 200, serperAnswer([])), { state: 'ok', results: [], message: '' });
+  assert.deepEqual(readSearchAnswer('serper', 200, {}), { state: 'ok', results: [], message: '' });
+  assert.equal(readSearchAnswer('serper', 200, null).state, 'error', 'a 200 that is not the JSON it should be');
+  assert.equal(readSearchAnswer('serper', 200, 'not json').state, 'error');
+  for (const status of [401, 403, 422]) {
+    const a = readSearchAnswer('serper', status, { message: 'Unauthorized' });
+    assert.equal(a.state, 'no-key');
+    assert.match(a.message, /Serper did not accept the key/);
+  }
+  for (const status of [402, 429]) assert.equal(readSearchAnswer('brave', status, null).state, 'quota');
+  assert.match(readSearchAnswer('brave', 429, null).message, /Brave Search has no free queries left/);
+  const down = readSearchAnswer('brave', 503, null);
+  assert.equal(down.state, 'error');
+  assert.match(down.message, /could not be read \(HTTP 503\)/);
+  // A failure never carries results that could be used.
+  for (const a of [down, readSearchAnswer('serper', 403, null)]) assert.deepEqual(a.results, []);
+});
+
+T('search key: the Test button says whether a lookup will work', () => {
+  assert.match(SEARCH_TEST_QUERY, /^site:linkedin\.com\/in "[^"]+"$/);
+  const good = searchTestOutcome('serper', readSearchAnswer('serper', 200, serperAnswer([
+    { title: 'Satya Nadella - Microsoft | LinkedIn', link: 'https://www.linkedin.com/in/satyanadella/' }
+  ])));
+  assert.deepEqual([good.ok, good.message], [true, 'OK — Serper returned 1 LinkedIn profile for ' + SEARCH_TEST_QUERY]);
+  const rejected = searchTestOutcome('serper', readSearchAnswer('serper', 403, null));
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /did not accept the key/);
+  const none = searchTestOutcome('brave', readSearchAnswer('brave', 200, braveAnswer([
+    { title: 'Satya Nadella - Wikipedia', url: 'https://en.wikipedia.org/wiki/Satya_Nadella' }
+  ])));
+  assert.equal(none.ok, false);
+  assert.match(none.error, /key was accepted, but the answer held no LinkedIn profile/);
+});
+
+T('search key: the two providers are rows of the key vault, with status and expiry', () => {
+  assert.ok(KEY_PROVIDERS.includes('serper') && KEY_PROVIDERS.includes('brave'));
+  assert.ok(emptyKeyMeta().serper && emptyKeyMeta().brave);
+  assert.equal(DEFAULT_SETTINGS.keys.serper, '');
+  assert.equal(DEFAULT_SETTINGS.keys.brave, '');
+  assert.equal(DEFAULT_SETTINGS.searchProvider, 'serper', 'a key, once saved, is used without another setting');
+});
+
+T('search key: a cell says where a found address came from', () => {
+  assert.equal(foundByLabel({ foundBy: 'serper' }), 'Found by a profile search through Serper');
+  assert.equal(foundByLabel({ foundBy: 'brave' }), 'Found by a profile search through Brave Search');
+  assert.equal(foundByLabel({ foundBy: 'bing' }), 'Found by a profile search on Bing');
+  assert.equal(foundByLabel({}), 'Found by a profile search', 'an address found before the source was kept');
+});
+
+T('search key: the message after a pass that could not use the key says so first', () => {
+  const res = { ok: true, state: 'ok', attempts: 4, resolved: 1, stillMissing: 3, leftToTry: 0,
+    keyError: 'Serper did not accept the key. Check it in Settings.' };
+  assert.match(findMissingOutcome(res),
+    /^Serper did not accept the key\. Check it in Settings\. Bing was used instead\. Looked up 4 people: found 1 profile\./);
+  assert.ok(findMissingOutcome({ ...res, keyError: '' }).startsWith('Looked up 4 people'));
+});
+
+T('search key: the line under the button names the source a press will really ask', () => {
+  const job = () => ({ results: [company('Acme Corp', [person('A B')])] });
+  const note = (search) => findMissingNote(findMissingView(job(), 6, search), job());
+  assert.match(note(''), /Looks this person up on Bing — up to 6 per company per press, about 2 seconds apart; stops if Bing asks for a human check\.$/);
+  assert.match(note('serper'), /Looks this person up through Serper — up to 6 per company per press, about 2 seconds apart\.$/);
+  assert.match(note('brave'), /Looks this person up through Brave Search — up to 6 per company per press, about 2 seconds apart\.$/);
+  assert.equal(findMissingView(job(), 6, 'unknown').search, '', 'an unknown source is none');
+});
+
+T('search key: Bing\'s unrelated page is explained as a limit, with the way out', () => {
+  assert.match(blankProfileReason({ resolveState: 'unrelated' }),
+    /how Bing answers while it limits automated searches from a network[\s\S]*not a sign that there is no profile[\s\S]*add a profile search key in Settings/);
+  assert.match(findMissingOutcome({ ok: true, state: 'blocked', reason: 'unrelated' }),
+    /unrelated to the names[\s\S]*limits automated searches from a network[\s\S]*Nothing is guessed[\s\S]*add a free profile search key in Settings/);
+});
+
+T('search key: Troubleshoot points at the key only when there is none to use', () => {
+  const missing = company('Acme Corp', [person('A B')]);
+  let f = findingOf(diagnose(withResults([missing])), 'setting-search');
+  assert.equal(f.level, 'info');
+  assert.equal(f.fix, 'open-settings');
+  assert.match(f.title, /No profile search key is saved/);
+  assert.match(f.detail, /1 person has no LinkedIn URL[\s\S]*free Serper key/);
+  // Everyone has an address: nothing to look up, so nothing to suggest.
+  assert.equal(findingOf(diagnose(withResults([acme()])), 'setting-search'), null);
+  // A working key is a note, not a problem.
+  f = findingOf(diagnose(withResults([missing], { settings: { ...facts().settings, searchKey: true } })), 'setting-search');
+  assert.equal(f.level, 'info');
+  assert.equal(f.fix, null);
+  assert.match(f.title, /Profile search: Serper \(key saved\)/);
+  // "Bing only" was chosen on purpose: respected, not second-guessed.
+  assert.equal(findingOf(diagnose(withResults([missing], {
+    settings: { ...facts().settings, searchProvider: 'bing' } })), 'setting-search'), null);
+  // The key is saved but was not accepted: that is worth a warning.
+  const rejected = withResults([missing], { settings: { ...facts().settings, searchKey: true } });
+  rejected.job.searchKeyError = 'Serper did not accept the key. Check it in Settings.';
+  f = findingOf(diagnose(rejected), 'setting-search');
+  assert.equal(f.level, 'warn');
+  assert.equal(f.fix, 'open-settings');
+  assert.match(f.detail, /Serper did not accept the key[\s\S]*read Bing’s results page instead/);
+});
+
 // ---- the real worker, end to end ------------------------------------------------
 // background.js runs unmodified against a small Chrome stand-in. Every page it
 // opens is a fixed result page in the shape Bing, LinkedIn and a company site
@@ -2178,8 +2364,9 @@ const COMPANY_QUERY = /Meridian Industries" \("CEO"/;
  *   { doc }  a Bing page, read by the real extractor
  *   { data } what a LinkedIn/company page extractor returns
  *   { slow } ms to wait first   { fail } the tab cannot be read
+ * `fetch` stands in for the network: the search APIs answer from there.
  */
-async function startWorker({ respond, settings, job }) {
+async function startWorker({ respond, settings, job, fetch: fakeFetch }) {
   const store = {};
   if (settings) store.settings = settings;
   if (job) store.job = job;
@@ -2240,6 +2427,7 @@ async function startWorker({ respond, settings, job }) {
       getPlatformInfo: () => {}
     }
   };
+  if (fakeFetch) globalThis.fetch = fakeFetch;
   await import(new URL('../background.js?flow=' + (++startWorker.count), import.meta.url).href);
   await new Promise(r => realSetTimeout(r, 5));
   const send = (msg, ms) => new Promise((resolve, reject) => {
@@ -2253,6 +2441,8 @@ startWorker.count = 0;
 async function withWorker(options, run) {
   const hadChrome = Object.prototype.hasOwnProperty.call(globalThis, 'chrome');
   const oldChrome = globalThis.chrome;
+  const hadFetch = Object.prototype.hasOwnProperty.call(globalThis, 'fetch');
+  const oldFetch = globalThis.fetch;
   let worker = null;
   fastTimers(true);
   try {
@@ -2261,6 +2451,9 @@ async function withWorker(options, run) {
   } finally {
     fastTimers(false);
     if (hadChrome) globalThis.chrome = oldChrome; else delete globalThis.chrome;
+    if (options.fetch) {
+      if (hadFetch) globalThis.fetch = oldFetch; else delete globalThis.fetch;
+    }
   }
 }
 
@@ -2612,9 +2805,188 @@ await TA('worker: an empty Bing page is reported as that, and is not searched ag
     const res = await w.send({ type: 'findMissing' });
     assert.equal(res.state, 'ok');
     const arun = w.store.job.results[0].people.find(p => p.name === 'Arun Nair');
-    assert.deepEqual([arun.resolveState, arun.url], ['empty', '']);
-    assert.match(blankProfileReason(arun), /Bing has no results for it at all/);
+  assert.deepEqual([arun.resolveState, arun.url], ['empty', '']);
+  assert.match(blankProfileReason(arun), /Bing has no results for it at all/);
+});
+
+// ---- the lookup through a saved search key --------------------------------------
+// The network is stood in for: `searchApi(...)` answers as Serper or Brave do
+// and records what was asked. `companySite` still serves Bing, so a test can
+// see whether the worker went there.
+
+/** A stand-in for one search API. `organicFor(query)` gives the result rows. */
+function searchApi(organicFor, { status = 200, brave = false } = {}) {
+  const fn = async (url, init = {}) => {
+    const q = brave ? (new URL(url).searchParams.get('q') || '') : (JSON.parse(init.body || '{}').q || '');
+    fn.calls.push({ url, method: init.method, headers: init.headers, q });
+    const rows = organicFor(q);
+    const body = brave
+      ? { query: { original: q }, web: { type: 'SearchResults', results: rows.map(r => ({ title: r.title, url: r.link, description: r.snippet })) } }
+      : { searchParameters: { q, type: 'search' }, organic: rows };
+    return new Response(JSON.stringify(fn.status === 200 ? body : { message: 'not allowed' }), { status: fn.status });
+  };
+  fn.calls = [];
+  fn.status = status;
+  return fn;
+}
+const API_PAGES = {
+  'Rhea Malhotra': () => [
+    { title: 'Rhea Malhotra - Chief Financial Officer - Meridian Industries | LinkedIn', link: 'https://in.linkedin.com/in/rhea-malhotra-59446516', snippet: 'Chief Financial Officer at Meridian Industries.' },
+    { title: 'Rhea Malhotra - Executive Accountant at Harry Fashion LLP | LinkedIn', link: 'https://www.linkedin.com/in/rhea-malhotra', snippet: 'Executive Accountant at Harry Fashion LLP.' }
+  ],
+  'Devika Rao': () => [
+    { title: 'Devika Rao - Executive Director, Meridian Industries | LinkedIn', link: 'https://www.linkedin.com/pub/devika-rao/', snippet: '' }
+  ],
+  // A same name at another employer: the strict rule applies to this source too.
+  'Kiran Shah': () => [{ title: 'Kiran Shah - Deloitte Consulting | LinkedIn', link: 'https://in.linkedin.com/in/kiran-shah-9302671', snippet: '' }],
+  // The index holds nothing for this name: an honest empty answer.
+  'Arun Nair': () => []
+};
+const apiNameIn = (q) => Object.keys(API_PAGES).find(n => q === 'site:linkedin.com/in "' + n + '"' ||
+  q.startsWith('site:linkedin.com/in "' + n + '" '));
+const apiFor = (q) => { const n = apiNameIn(q); return n ? API_PAGES[n]() : []; };
+/** Bing in one of its bad moods for every name: results that have nothing to do with them. */
+const limitedSite = (url) => {
+  const reply = companySite(url);
+  return reply && reply.doc && isPersonQuery(queryOf(url)) ? bingPage(WITHOUT_PROFILES) : reply;
+};
+
+await TA('worker: with a search key saved, "Find missing" is answered while Bing is limiting the network', async () => {
+  const api = searchApi(apiFor);
+  await withWorker({ respond: limitedSite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    await researchMeridian(w);
+    const opened = w.opened.length;
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.ok, res.state, res.attempts, res.resolved, res.keyError], [true, 'ok', 4, 2, '']);
+    assert.equal(w.opened.length, opened, 'no page was opened: Bing was not asked');
+    assert.ok(api.calls.length >= 4 && api.calls.length <= 8, 'one or two queries per person: ' + api.calls.length);
+    for (const c of api.calls) {
+      assert.equal(c.url, 'https://google.serper.dev/search');
+      assert.equal(c.method, 'POST');
+      assert.equal(c.headers['X-API-KEY'], 'key-1');
+    }
+    const rows = csvByName(w.store);
+    assert.equal(rows['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'the one at this company, not the same-name stranger');
+    assert.equal(rows['Devika Rao'].LINKEDIN_URL, 'https://www.linkedin.com/pub/devika-rao/');
+    assert.equal(rows['Kiran Shah'].LINKEDIN_URL, '', 'the strict rule applies to this source too');
+    assert.equal(rows['Arun Nair'].LINKEDIN_URL, '', 'nothing indexed');
+    const people = w.store.job.results[0].people;
+    for (const p of people) assert.equal(csvByName(w.store)[p.name].LINKEDIN_URL, linkedinUrlForExport(p.url), p.name);
+    assert.equal(people.find(p => p.name === 'Rhea Malhotra').foundBy, 'serper');
+    assert.equal(people.find(p => p.name === 'Arun Nair').resolveState, 'empty');
+    assert.equal(people.find(p => p.name === 'Kiran Shah').resolveState, 'no_match');
+    // An empty cell says which index was asked — it was not Bing.
+    assert.match(blankProfileReason(people.find(p => p.name === 'Arun Nair')), /Searched for this name through Serper: Serper has no results for it at all/);
+    // Kiran Shah: a same-name profile at another employer, so the cell points to a hand check.
+    assert.match(blankProfileReason(people.find(p => p.name === 'Kiran Shah')),
+      /A LinkedIn profile with this name was found through Serper, but it does not mention this company/);
+    assert.equal(foundByLabel(people.find(p => p.name === 'Rhea Malhotra')), 'Found by a profile search through Serper');
+    assert.match(blankProfileReason({ name: 'A B', resolveState: 'no_match', resolveDetail: 'unproven', searchedBy: 'brave' }),
+      /A LinkedIn profile with this name was found through Brave Search, but it does not mention this company/);
+    assert.equal(w.store.job.attention, null, 'a key that works is not a problem');
+    assert.equal(w.store.job.searchKeyError, null);
+    assert.equal(w.store.job.finding, null, 'the pass is closed');
   });
+});
+
+await TA('worker: a search key that is not accepted is reported, and Bing is used as before', async () => {
+  const api = searchApi(() => [], { status: 403 });
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'bad-key' }) }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.attempts, res.resolved], ['ok', 4, 2], 'Bing answered as it always did');
+    assert.match(String(res.keyError), /Serper did not accept the key/);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(w.store.job.results[0].people.find(p => p.name === 'Rhea Malhotra').foundBy, 'bing');
+    assert.ok(personQueries(w.opened).length > 0, 'Bing was asked');
+    // Said where the user will see it: under the button, and in the toast.
+    assert.match(String(w.store.job.attention), /^Serper did not accept the key[\s\S]*Bing was used instead\.$/);
+    assert.match(String(w.store.job.searchKeyError), /did not accept the key/);
+    assert.match(findMissingOutcome(res), /^Serper did not accept the key[\s\S]*Bing was used instead\. Looked up 4 people/);
+    assert.match(findMissingNote(findMissingView(w.store.job, 6), w.store.job), /Bing was used instead/);
+  });
+});
+
+await TA('worker: an honest "nothing indexed" from the key is final — Bing is not asked as well', async () => {
+  // Bing happens to know these profiles; the key's answer still stands.
+  const api = searchApi(() => []);
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    await researchMeridian(w);
+    const opened = w.opened.length;
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.attempts, res.resolved, res.keyError], ['ok', 4, 0, '']);
+    assert.equal(w.opened.length, opened, 'no Bing page was opened');
+    assert.ok(w.store.job.results[0].people.every(p => p.resolveState === 'empty'), 'and nobody is written off as "no profile"');
+    assert.equal(w.store.job.attention, null);
+  });
+});
+
+await TA('worker: the Brave Search key answers in its own shape, under the same rule', async () => {
+  const api = searchApi(apiFor, { brave: true });
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ brave: 'token-1' }, { searchProvider: 'brave' }) }, async (w) => {
+    await researchMeridian(w);
+    const opened = w.opened.length;
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.resolved, res.keyError], ['ok', 2, '']);
+    assert.equal(w.opened.length, opened);
+    const call = api.calls[0];
+    assert.equal(new URL(call.url).origin, 'https://api.search.brave.com');
+    assert.equal(call.method, 'GET');
+    assert.equal(call.headers['X-Subscription-Token'], 'token-1');
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(w.store.job.results[0].people.find(p => p.name === 'Rhea Malhotra').foundBy, 'brave');
+  });
+});
+
+await TA('worker: "Bing only" ignores a saved key, and a key fills the lookup inside a run too', async () => {
+  const api = searchApi(apiFor);
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }, { searchProvider: 'bing' }) }, async (w) => {
+    await researchMeridian(w);
+    await w.send({ type: 'findMissing' });
+    assert.equal(api.calls.length, 0, 'the key is not used');
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'Bing found it');
+  });
+  await withWorker({ respond: limitedSite, fetch: api, settings: withKeys({ serper: 'key-1' }, { resolveProfiles: true }) }, async (w) => {
+    const comp = await researchMeridian(w);
+    assert.ok(api.calls.length > 0, 'the lookup ran through the key');
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'although Bing was limiting the network');
+    assert.deepEqual([comp.discovery.resolve.attempts, comp.discovery.resolve.resolved, comp.discovery.resolve.state], [4, 2, 'ok']);
+  });
+});
+
+await TA('worker: a search service that cannot be reached is an error, never "no profile"', async () => {
+  const api = async () => { throw new TypeError('Failed to fetch'); };
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.resolved], ['ok', 2], 'Bing answered as before');
+    assert.match(String(res.keyError), /Serper could not be reached/);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    // The verdicts that follow are Bing's own: it was asked for everyone.
+    assert.equal(personQueries(w.opened).length, 6, 'four people, two of them retried with the company');
+    assert.equal(w.store.job.results[0].people.find(p => p.name === 'Arun Nair').resolveState, 'no_match');
+  });
+});
+
+await TA('worker: "Test profile search" asks one real query and reports the answer', async () => {
+  const api = searchApi((q) => q === SEARCH_TEST_QUERY
+    ? [{ title: 'Satya Nadella - Microsoft | LinkedIn', link: 'https://www.linkedin.com/in/satyanadella/' }] : []);
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    const good = await w.send({ type: 'testSearch', provider: 'serper' });
+    assert.deepEqual([good.ok, good.message], [true, 'OK — Serper returned 1 LinkedIn profile for ' + SEARCH_TEST_QUERY]);
+    assert.equal(api.calls.length, 1, 'one query: one free credit');
+    assert.equal(api.calls[0].q, SEARCH_TEST_QUERY);
+    api.status = 429;
+    const limited = await w.send({ type: 'testSearch', provider: 'serper' });
+    assert.deepEqual([limited.ok, limited.error], [false, 'Serper has no free queries left right now.']);
+    // No key for the provider asked about: said plainly, and nothing is sent.
+    api.calls.length = 0;
+    const none = await w.send({ type: 'testSearch', provider: 'brave' });
+    assert.equal(none.ok, false);
+    assert.match(String(none.error), /No Brave Search key saved/);
+    assert.equal(api.calls.length, 0);
+  });
+});
 });
 
 // ---- v1.4.1 ESM link check (reproduces Chrome "status code: 15") ----

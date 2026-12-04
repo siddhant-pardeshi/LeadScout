@@ -148,7 +148,7 @@
       </div>
       <div class="export-row">
         <button id="btnFindMissing" class="btn ghost small hidden"
-          title="Search Bing for each person who is still missing a profile">🔎 Find missing LinkedIn URLs</button>
+          title="Look up each person who is still missing a profile — through the saved search key, or on Bing">🔎 Find missing LinkedIn URLs</button>
       </div>
       <p class="hint hidden" id="findMissingNote"></p>
       <div class="export-row main">
@@ -236,7 +236,40 @@
             </div>
             <label class="key-exp"><span>Expiry / rotation date</span><input type="date" id="setExpHunter"></label>
           </div>
+
+          <div class="key-row" data-provider="serper">
+            <div class="key-top"><span class="key-name">Serper <em>optional · LinkedIn profile search</em></span><span class="key-status none" id="keyStatusSerper">not saved</span></div>
+            <div class="key-line">
+              <input type="password" id="setKeySerper" class="text-input key-input" autocomplete="off" spellcheck="false" placeholder="Serper API key">
+              <button class="btn ghost small" data-key-save="serper">Save</button>
+              <button class="icon-btn tiny" data-key-clear="serper" title="Remove saved key" aria-label="Remove Serper key">✕</button>
+            </div>
+            <label class="key-exp"><span>Expiry / rotation date</span><input type="date" id="setExpSerper"></label>
+          </div>
+
+          <div class="key-row" data-provider="brave">
+            <div class="key-top"><span class="key-name">Brave Search <em>optional · LinkedIn profile search</em></span><span class="key-status none" id="keyStatusBrave">not saved</span></div>
+            <div class="key-line">
+              <input type="password" id="setKeyBrave" class="text-input key-input" autocomplete="off" spellcheck="false" placeholder="Brave Search API subscription token">
+              <button class="btn ghost small" data-key-save="brave">Save</button>
+              <button class="icon-btn tiny" data-key-clear="brave" title="Remove saved key" aria-label="Remove Brave Search key">✕</button>
+            </div>
+            <label class="key-exp"><span>Expiry / rotation date</span><input type="date" id="setExpBrave"></label>
+          </div>
         </details>
+
+        <div class="card-head mt" id="profileSearchHead"><h2>LinkedIn profile search</h2></div>
+        <label class="opt">
+          <span>Look up missing LinkedIn URLs with</span>
+          <select id="setSearchProvider">
+            <option value="serper">Serper — Google results · free key at serper.dev</option>
+            <option value="brave">Brave Search API — brave.com/search/api</option>
+            <option value="bing">Bing only — no key; Bing limits automated searches on some networks</option>
+          </select>
+        </label>
+        <p class="kv-help" id="profileSearchHelp">The lookup reads Bing's results page by default. When Bing limits automated searches from a network, it answers a name with unrelated results and the LINKEDIN_URL column stays empty. With a search key saved, each person is looked up there instead — one query per person, two at most.</p>
+        <button id="btnTestSearch" class="btn ghost small">🔎 Test profile search</button>
+        <span id="searchTestResult" class="test-result"></span>
         <div id="customFields" class="hidden">
           <label class="opt"><span>Custom base URL (e.g. https://api.example.com/v1)</span><input type="text" id="setCustomBase" class="text-input" placeholder="https://api.example.com/v1"></label>
           <label class="opt"><span>Custom model id</span><input type="text" id="setCustomModel" class="text-input" placeholder="gpt-4o-mini"></label>

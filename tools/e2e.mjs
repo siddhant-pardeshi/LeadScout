@@ -89,6 +89,39 @@ const SEED_ROWS = [
     company: 'Lupin limited', companySize: '', country: '', industry: '', website: 'lupin.com', linkedinUrl: '', status: '', source: 'test' }
 ];
 
+// A finished run whose two people have no profile address and have not been
+// looked up yet, and a Serper key saved in Settings.
+const RHEA_PROFILE = 'https://www.linkedin.com/in/rhea-malhotra-59446516/';
+const KEY_JOB = {
+  running: false, paused: false, cursor: 1, doneCount: 1, perCompanyMs: 1200,
+  startedAt: 1, finishedAt: 2, updatedAt: 3, attention: null, searchKeyError: null,
+  queue: [{ id: 'k1', type: 'name', slug: 'meridian-industries-group', name: 'Meridian Industries',
+    input: 'Meridian Industries', status: 'done', error: '' }],
+  results: [{
+    id: 'k1', input: 'Meridian Industries', type: 'name', slug: 'meridian-industries-group',
+    url: 'https://www.linkedin.com/company/meridian-industries-group/', name: 'Meridian Industries',
+    industry: 'Chemicals', size: '10,001+ employees', hq: 'Mumbai, Maharashtra, India',
+    website: 'https://www.meridian.example', country: 'India', factSource: 'linkedin',
+    status: 'done', outcome: '', error: '',
+    people: [
+      { name: 'Rhea Malhotra', designation: 'Chief Financial Officer', url: '', urlVerified: false,
+        currentEmployer: 'official', sourceType: 'official', cat: 'C-Suite', pri: 1, score: 100, priority: 'P1',
+        evidenceUrl: 'https://www.meridian.example/leadership' },
+      { name: 'Arun Nair', designation: 'Chief Operating Officer', url: '', urlVerified: false,
+        currentEmployer: 'official', sourceType: 'official', cat: 'C-Suite', pri: 1, score: 90, priority: 'P1',
+        evidenceUrl: 'https://www.meridian.example/leadership' }
+    ],
+    discovery: { resolve: { attempts: 0, resolved: 0, state: 'none' } }
+  }]
+};
+const keySettings = (serper) => ({
+  provider: 'none', keys: { groq: '', gemini: '', openrouter: '', custom: '', hunter: '', serper, brave: '' },
+  models: { groq: '', gemini: '', openrouter: '', custom: '' }, customBase: '', customModel: '',
+  scanMode: 'standard', deepScan: true, resolveProfiles: false, maxResolvePerCompany: 6,
+  includeEmails: true, fillMissing: false, aiAssist: false, bingDelayMs: 2200,
+  searchHost: 'www.bing.com', searchProvider: 'serper', theme: 'dark'
+});
+
 // The rows the download must contain, in order.
 // Rows come out by company name, then by priority and score: P1 before P2.
 // The grid lists people only — a company without one writes no row at all.
@@ -436,6 +469,75 @@ const findMissingState = `(() => {
     note: n ? n.textContent.replace(/\\s+/g, ' ').trim() : '' };
 })()`;
 
+/** The tooltip of the link in a person's LINKEDIN_URL cell (its row is found by first name). */
+const linkedinLinkTitle = (firstName) => `(() => {
+  const tr = [...document.querySelectorAll('.res-table tbody tr')].find(r => r.children[0].textContent.trim() === ${JSON.stringify(firstName)});
+  const a = tr && tr.lastElementChild.querySelector('a');
+  return a ? a.title : null;
+})()`;
+
+/** What the job in storage says about a person, after a lookup. */
+const personState = (firstName) => `chrome.storage.local.get('job').then(v => {
+  const p = ((v.job.results[0] || {}).people || []).find(x => x.name.split(' ')[0] === ${JSON.stringify(firstName)}) || null;
+  return p && { url: p.url, resolveState: p.resolveState, foundBy: p.foundBy, searchedBy: p.searchedBy };
+})`;
+
+/**
+ * Stand in for the search API on the network. The worker's real fetch() to
+ * Serper is answered from here, in the shape Serper documents, and every
+ * request is recorded. Call `attach()` after waking the worker: a service
+ * worker that was restarted is a new target.
+ */
+async function standInForSearchApi(extId, bodyFor) {
+  const standIn = { calls: [], errors: [], status: 200, sessions: new Set() };
+  browser.on('Fetch.requestPaused', (p, sid) => {
+    if (!standIn.sessions.has(sid)) return;
+    const request = p.request;
+    const call = { url: request.url, method: request.method, headers: request.headers, body: JSON.parse(request.postData || '{}') };
+    standIn.calls.push(call);
+    const body = standIn.status === 200 ? bodyFor(call) : { message: 'not allowed' };
+    // The id of the paused request is `requestId` on the event itself. An
+    // answer that does not arrive leaves it paused, and the worker's own
+    // timeout is what ends the wait — so a failure here is kept, not hidden.
+    browser.send('Fetch.fulfillRequest', {
+      requestId: p.requestId, responseCode: standIn.status,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+      body: Buffer.from(JSON.stringify(body)).toString('base64')
+    }, sid).catch((e) => { standIn.errors.push(String((e && e.message) || e)); });
+  });
+  standIn.attach = async () => {
+    const { targetInfos } = await browser.send('Target.getTargets');
+    const worker = targetInfos.find(t => t.type === 'service_worker' &&
+      t.url.startsWith('chrome-extension://' + extId + '/'));
+    if (!worker) throw new Error('the service worker is not running');
+    if (standIn.workerId === worker.targetId) return;
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+    await browser.send('Fetch.enable', { patterns: [{ urlPattern: 'https://google.serper.dev/*' }] }, sessionId);
+    standIn.sessions.add(sessionId);
+    standIn.workerId = worker.targetId;
+  };
+  return standIn;
+}
+
+/** Serper's answer for the people of KEY_JOB: Rhea's profile is there, Arun has none indexed. */
+const serperBody = (call) => {
+  const q = call.body.q || '';
+  if (q === 'site:linkedin.com/in "Satya Nadella"') {
+    return { searchParameters: { q, type: 'search' }, organic: [
+      { title: 'Satya Nadella - Microsoft | LinkedIn', link: 'https://www.linkedin.com/in/satyanadella/', snippet: 'Chairman and CEO of Microsoft.', position: 1 }
+    ] };
+  }
+  if (q === 'site:linkedin.com/in "Rhea Malhotra"') {
+    return { searchParameters: { q, type: 'search' }, organic: [
+      { title: 'Rhea Malhotra - Executive Accountant at Harry Fashion LLP | LinkedIn', link: 'https://www.linkedin.com/in/rhea-malhotra',
+        snippet: 'Executive Accountant at Harry Fashion LLP.', position: 1 },
+      { title: 'Rhea Malhotra - Chief Financial Officer - Meridian Industries | LinkedIn', link: 'https://in.linkedin.com/in/rhea-malhotra-59446516',
+        snippet: 'Chief Financial Officer at Meridian Industries.', position: 2 }
+    ] };
+  }
+  return { searchParameters: { q, type: 'search' }, organic: [] };
+};
+
 /**
  * The LINKEDIN_URL column on one page, against the CSV: a found profile is a
  * real link whose address and text are the CSV value; an empty cell has no
@@ -672,6 +774,188 @@ try {
 
   check('results: no uncaught page errors', results.errors.length === 0, results.errors.join('\n'));
   await results.close();
+
+  // ------------------------------------------------- profile search key ----
+  // The lookup through a saved key, in the real browser: the real button, the
+  // real service worker and its real fetch(). Only the search API's answer on
+  // the network is substituted, in Serper's documented shape.
+  console.log('\n[profile search key]');
+  const api = await standInForSearchApi(extId, serperBody);
+  const keyPage = await openPage('results.html', 1400, 900);
+  await keyPage.go('chrome-extension://' + extId + '/results.html');
+  await keyPage.eval('chrome.storage.local.set(' + JSON.stringify({ settings: keySettings('e2e-key'), job: KEY_JOB }) + ')');
+  await keyPage.reload();
+  await sleep(400);
+  // Wake the worker, then stand in for the API it will call.
+  await keyPage.eval('chrome.runtime.sendMessage({ type: "ping" }).then(() => true)');
+  await sleep(300);
+  await api.attach();
+
+  const keyControl = await keyPage.eval(findMissingState);
+  check('key: "Find missing LinkedIn URLs" is offered for two people not searched yet',
+    keyControl.button === true && /2 people have no LinkedIn URL yet\./.test(keyControl.note) &&
+    /up through Serper — up to 6 per company per press/.test(keyControl.note), JSON.stringify(keyControl));
+  const bingTabsBefore = await keyPage.eval('chrome.tabs.query({ url: "https://www.bing.com/*" }).then(t => t.length)');
+  await keyPage.eval(click('btnFindMissing'));
+  let looked = '';
+  try {
+    looked = await waitFor(async () => {
+      const state = await keyPage.eval(personState('Arun'));
+      return state && state.resolveState ? state : '';
+    }, 25000, 'the lookup through the key');
+  } catch (e) {
+    // Say where it stopped, so a failure here is a finding and not a guess.
+    const jobNow = await keyPage.eval('chrome.storage.local.get("job").then(v => v.job)');
+    const tabsNow = await keyPage.eval('chrome.tabs.query({}).then(t => t.map(x => String(x.url || "").slice(0, 90)))');
+    check('key: the lookup through the key finished', false, e.message +
+      '\nAPI calls: ' + JSON.stringify(api.calls.map(c => [c.method, c.url, c.body])) +
+      '\nAPI errors: ' + JSON.stringify(api.errors) +
+      '\njob: ' + JSON.stringify({ finding: jobNow.finding, attention: jobNow.attention, searchKeyError: jobNow.searchKeyError,
+        people: (jobNow.results[0].people || []).map(p => [p.name, p.resolveState, p.url]) }) +
+      '\ntabs: ' + JSON.stringify(tabsNow));
+    await keyPage.close();
+    throw e;
+  }
+  await sleep(600);
+
+  check('key: the worker asked the search API itself, once per query, with the saved key in a header',
+    api.calls.length === 3 &&
+    api.calls.every(c => c.url === 'https://google.serper.dev/search' && c.method === 'POST' &&
+      Object.entries(c.headers).some(([k, v]) => k.toLowerCase() === 'x-api-key' && v === 'e2e-key')) &&
+    same(api.calls.map(c => c.body.q), [
+      'site:linkedin.com/in "Rhea Malhotra"', 'site:linkedin.com/in "Arun Nair"',
+      'site:linkedin.com/in "Arun Nair" Meridian Industries'
+    ]),
+    JSON.stringify(api.calls.map(c => [c.method, c.url, c.body])));
+  const bingTabsAfter = await keyPage.eval('chrome.tabs.query({ url: "https://www.bing.com/*" }).then(t => t.length)');
+  check('key: Bing was not asked — no search tab was opened for the lookup', bingTabsAfter === bingTabsBefore,
+    bingTabsBefore + ' → ' + bingTabsAfter + ' Bing tabs');
+  const rhea = await keyPage.eval(personState('Rhea'));
+  check('key: the worker kept the profile that names this person at this company, not the same-name stranger',
+    same([rhea.url, rhea.resolveState, rhea.foundBy, rhea.searchedBy],
+      [RHEA_PROFILE, 'auto', 'serper', 'serper']), JSON.stringify(rhea));
+  check('key: an honest empty answer is kept as that, from the index that gave it',
+    same([looked.url, looked.resolveState, looked.searchedBy], ['', 'empty', 'serper']), JSON.stringify(looked));
+
+  const cells = await keyPage.eval(linkedinCells);
+  const byName = Object.fromEntries(cells.map(c => [c.name, c]));
+  const rheaCell = byName['Rhea Malhotra'];
+  check('key: the cell holds that address as a real link, and its tooltip says where it came from',
+    !!rheaCell && rheaCell.hasLink && rheaCell.href === RHEA_PROFILE && rheaCell.text === RHEA_PROFILE &&
+    (await keyPage.eval(linkedinLinkTitle('Rhea'))) === 'Found by a profile search through Serper', JSON.stringify(rheaCell));
+  const arunCell = byName['Arun Nair'];
+  check('key: the person not in that index stays an empty cell whose tooltip names the index that was asked',
+    !!arunCell && !arunCell.hasLink && arunCell.text === '' &&
+    /Searched for this name through Serper: Serper has no results for it at all/.test(arunCell.title), JSON.stringify(arunCell));
+  const after = await keyPage.eval(tableState);
+  check('key: the toast reports the real outcome of the press', /Looked up 2 people: found 1 profile\./.test(after.toast), after.toast);
+  await keyPage.shot(join(qaDir, 'e2e-key-results.png'));
+
+  await keyPage.eval(HOOKS);
+  await keyPage.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await keyPage.eval('window.__t');
+  if (t.downloads[0]) {
+    const table = parseCsv(t.downloads[0]);
+    const rowOf = (first) => table.slice(1).find(r => r[0] === first);
+    check('key: the CSV holds exactly the address on screen, and an empty last cell for the person not found',
+      same(table[0], CONTRACT) && table.slice(1).length === 2 && rowOf('Rhea')[9] === RHEA_PROFILE && rowOf('Arun')[9] === '',
+      JSON.stringify(table.slice(1)));
+  } else check('key: Download CSV produces a file', false, 'no download');
+
+  // Troubleshoot knows the key is there and working.
+  await keyPage.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const keyDiag = await keyPage.eval(troubleState);
+  const keyFinding = await keyPage.eval(findingText('setting-search'));
+  check('key: Troubleshoot notes the saved, working key and no longer suggests one',
+    !!keyDiag && keyDiag.findings.includes('setting-search:info') && !!keyFinding &&
+    /Profile search: Serper \(key saved\)/.test(keyFinding.text) && keyFinding.fix === null,
+    JSON.stringify(keyDiag) + ' ' + JSON.stringify(keyFinding));
+  await keyPage.eval(closePanel);
+  check('key: no uncaught page errors', keyPage.errors.length === 0, keyPage.errors.join('\n'));
+  await keyPage.close();
+
+  // ---- the real Settings: the key's row, the provider, and "Test profile search"
+  const keyPopup = await openPage('popup.html', 470, 760);
+  await keyPopup.go('chrome-extension://' + extId + '/popup.html');
+  await sleep(400);
+  await keyPopup.eval(click('btnSettings'));
+  await sleep(300);
+  const vault = await keyPopup.eval(`(() => ({
+    provider: document.getElementById('setSearchProvider').value,
+    serperKey: document.getElementById('setKeySerper').value,
+    serperStatus: document.getElementById('keyStatusSerper').textContent,
+    braveStatus: document.getElementById('keyStatusBrave').textContent,
+    open: !document.getElementById('settingsModal').classList.contains('hidden')
+  }))()`);
+  check('key: Settings holds the Serper key in its own vault row, with its status, used for the chosen provider',
+    vault && vault.open && same([vault.provider, vault.serperKey, vault.serperStatus, vault.braveStatus],
+      ['serper', 'e2e-key', 'saved · no expiry', 'not saved']), JSON.stringify(vault));
+  const keyPopupUnbound = await unboundButtons(keyPopup);
+  check('key: every button in Settings has its handler connected, the new Test button included',
+    keyPopupUnbound.length === 0, keyPopupUnbound.join(', '));
+
+  await keyPopup.eval('chrome.runtime.sendMessage({ type: "ping" }).then(() => true)');
+  await sleep(300);
+  await api.attach();
+  const testLine = () => keyPopup.eval("document.getElementById('searchTestResult').textContent");
+  await keyPopup.eval(click('btnTestSearch'));
+  const tested = await waitFor(async () => (/^[✓✗]/.test(await testLine()) ? (await testLine()) : ''), 15000, 'the test of the key');
+  check('key: "Test profile search" sends one real query and reports that the key answers',
+    tested === '✓ OK — Serper returned 1 LinkedIn profile for site:linkedin.com/in "Satya Nadella"' &&
+    api.calls[api.calls.length - 1].body.q === 'site:linkedin.com/in "Satya Nadella"', tested);
+  // A picture of the new section, for the README and for a quick look.
+  await keyPopup.eval("document.getElementById('profileSearchHead').scrollIntoView({ block: 'start' })");
+  await sleep(300);
+  await keyPopup.eval("(() => { const el = document.getElementById('searchTestResult'); el.className = 'test-result'; el.textContent = ''; return true; })()");
+  await keyPopup.shot(join(qaDir, 'e2e-key-settings-search.png'));
+  await keyPopup.eval("document.getElementById('setKeySerper').scrollIntoView({ block: 'center' })");
+  await sleep(300);
+  await keyPopup.shot(join(qaDir, 'e2e-key-settings-keys.png'));
+
+  // The same button reports a key the service does not accept.
+  api.status = 403;
+  await keyPopup.eval(click('btnTestSearch'));
+  const rejected = await waitFor(async () => (/^✗/.test(await testLine()) ? (await testLine()) : ''), 15000, 'the rejected key');
+  check('key: a key the service does not accept is reported as exactly that',
+    rejected === '✗ Serper did not accept the key. Check it in Settings.', rejected);
+  api.status = 200;
+
+  // Troubleshoot's "Open Settings" lands on the profile search section, from the results page.
+  await keyPopup.eval('chrome.storage.local.set(' + JSON.stringify({ settings: keySettings('') }) + ')');
+  await keyPopup.close();
+  const noKeyPage = await openPage('results.html', 1400, 900);
+  await noKeyPage.go('chrome-extension://' + extId + '/results.html');
+  await noKeyPage.eval('chrome.storage.local.set(' + JSON.stringify({ job: KEY_JOB }) + ')');
+  await noKeyPage.reload();
+  await sleep(400);
+  await noKeyPage.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const noKeyDiag = await noKeyPage.eval(troubleState);
+  check('key: with no key saved and people without an address, Troubleshoot says the lookup depends on Bing alone and offers Settings',
+    !!noKeyDiag && noKeyDiag.findings.includes('setting-search:info') && noKeyDiag.fixes.includes('open-settings'),
+    JSON.stringify(noKeyDiag));
+  await noKeyPage.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="setting-search"] [data-fix]'); if (b) b.click(); return !!b; })()`);
+  const settingsTab = await waitFor(async () => {
+    const { targetInfos } = await browser.send('Target.getTargets');
+    const hit = targetInfos.find(tg => tg.type === 'page' && tg.url.endsWith('/popup.html#search'));
+    return hit ? hit : '';
+  }, 8000, 'the Settings page to open');
+  check('key: the "Open Settings" fix opens the popup at its hash for the profile search', !!settingsTab, 'no popup.html#search page appeared');
+  if (settingsTab) {
+    const { sessionId: sid } = await browser.send('Target.attachToTarget', { targetId: settingsTab.targetId, flatten: true });
+    const opened = await waitFor(async () => {
+      const r = await browser.send('Runtime.evaluate', { returnByValue: true, expression:
+        "(() => { const m = document.getElementById('settingsModal'); return m && !m.classList.contains('hidden') ? " +
+        "{ vault: document.getElementById('keyVault').open, provider: document.getElementById('setSearchProvider').value } : ''; })()" }, sid);
+      return r && r.result && r.result.value;
+    }, 8000, 'Settings to open at the profile search');
+    check('key: that page has Settings open, the key vault unfolded and the profile search chosen',
+      !!opened && opened.vault === true && opened.provider === 'serper', JSON.stringify(opened));
+    await browser.send('Target.closeTarget', { targetId: settingsTab.targetId });
+  }
+  await noKeyPage.close();
 
   // ---------------------------------------------------------- side panel ----
   console.log('\n[side panel]');
