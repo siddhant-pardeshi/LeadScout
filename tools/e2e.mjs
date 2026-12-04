@@ -7,7 +7,7 @@
 //
 //   powershell -ExecutionPolicy Bypass -File tools\e2e.ps1
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 // ------------------------------------------------------------ expectations ----
@@ -141,6 +141,81 @@ const EXPECTED_WORKSPACE_ROWS = [
     'India', 'Software Development', 'acme.example', 'https://www.linkedin.com/in/asha-shah/'],
   ['Ravi', 'Kumar Rao', 'Head of AI', '', 'Lupin limited', '', '', '', 'lupin.com', '']
 ];
+
+// A finished run for README's pictures. Everything in it is fictional: the
+// domains end in .example, which is reserved for examples, and the profile
+// addresses are sample handles. The statuses are the ones the extension writes.
+const demoPerson = (over) => ({
+  urlVerified: false, currentEmployer: 'current', sourceType: 'linkedin', cat: 'C-Suite',
+  pri: 1, score: 100, priority: 'P1', ...over
+});
+// Finished three quarters of an hour ago, so Troubleshoot reads it as fresh.
+const DEMO_FINISHED = Date.now() - 45 * 60000;
+const DEMO_JOB = {
+  running: false, paused: false, cursor: 3, doneCount: 3, perCompanyMs: 1400,
+  startedAt: DEMO_FINISHED - 5 * 60000, finishedAt: DEMO_FINISHED, updatedAt: DEMO_FINISHED, attention: null,
+  queue: [
+    { id: 'd1', type: 'url', slug: 'acme-corp', name: null, input: 'https://www.linkedin.com/company/acme-corp/', status: 'done', error: '' },
+    { id: 'd2', type: 'name', slug: 'meridian-industries', name: 'Meridian Industries', input: 'meridian industries', status: 'done', error: '' },
+    { id: 'd3', type: 'name', slug: 'northwind-labs', name: 'Northwind Labs', input: 'northwindlabs.io', status: 'done', error: '' }
+  ],
+  results: [
+    { id: 'd1', input: 'https://www.linkedin.com/company/acme-corp/', type: 'url', slug: 'acme-corp',
+      url: 'https://www.linkedin.com/company/acme-corp/', name: 'Acme Corp',
+      industry: 'Software Development', size: '201-500 employees', hq: 'Pune, Maharashtra, India',
+      website: 'https://www.acme-corp.example/about', country: 'India', factSource: 'linkedin',
+      status: 'done', outcome: '', error: '',
+      people: [
+        demoPerson({ name: 'Asha Shah', designation: 'Chief Technology Officer',
+          url: 'https://www.linkedin.com/in/asha-shah-9f3k/', urlVerified: true,
+          email: 'asha.shah@acme.example', emailStatus: 'pattern from Hunter.io (domain-verified)' }),
+        demoPerson({ name: 'Meera Iyer', designation: 'Chief Executive Officer', score: 110 })
+      ] },
+    { id: 'd2', input: 'meridian industries', type: 'name', slug: 'meridian-industries',
+      url: 'https://www.linkedin.com/company/meridian-industries/', name: 'Meridian Industries',
+      industry: 'Industrial Automation', size: '1,001-5,000 employees', hq: 'Mumbai, Maharashtra, India',
+      website: 'https://www.meridian.example', country: 'India', factSource: 'linkedin',
+      status: 'done', outcome: '', error: '',
+      people: [
+        demoPerson({ name: 'Diego Marín', designation: 'VP of Engineering', cat: 'Engineering', pri: 2, score: 90, priority: 'P2',
+          currentEmployer: 'official', sourceType: 'official', evidenceUrl: 'https://www.meridian.example/leadership',
+          url: 'https://www.linkedin.com/in/diego-marin-4c8t/', linkedinSource: 'search',
+          resolveState: 'auto', foundBy: 'serper', searchedBy: 'serper' }),
+        demoPerson({ name: 'Lena Fischer', designation: 'CTO', score: 96,
+          url: 'https://www.linkedin.com/in/lena-fischer-2m6b/', urlVerified: true })
+      ] },
+    { id: 'd3', input: 'northwindlabs.io', type: 'name', slug: 'northwind-labs',
+      url: 'https://www.linkedin.com/company/northwind-labs/', name: 'Northwind Labs',
+      industry: 'Research Services', size: '51-200 employees', hq: 'Bengaluru, Karnataka, India',
+      website: 'https://www.northwind.example', country: 'India', factSource: 'linkedin',
+      status: 'done', outcome: '', error: '',
+      people: [
+        demoPerson({ name: 'Priya Kumar', designation: 'Head of AI', cat: 'AI & Automation', pri: 2, score: 92, priority: 'P2',
+          email: 'priya@northwind.example', emailStatus: 'estimated — unverified',
+          resolveState: 'empty', searchedBy: 'serper' }),
+        demoPerson({ name: 'Tom Becker', designation: 'CFO & Co-Founder', score: 88,
+          currentEmployer: 'official', sourceType: 'official', evidenceUrl: 'https://www.northwind.example/about',
+          url: 'https://www.linkedin.com/in/tom-becker-7q1d/', linkedinSource: 'official-page' })
+      ] }
+  ]
+};
+
+// The same people as workspace rows, for the side panel's picture.
+const DEMO_ROWS = [
+  ['Asha', 'Shah', 'Chief Technology Officer', 'asha.shah@acme.example', 'Acme Corp', '201-500 employees',
+    'India', 'Software Development', 'acme-corp.example', 'https://www.linkedin.com/in/asha-shah-9f3k/', 'direct'],
+  ['Meera', 'Iyer', 'Chief Executive Officer', '', 'Acme Corp', '201-500 employees',
+    'India', 'Software Development', 'acme-corp.example', '', ''],
+  ['Diego', 'Marín', 'VP of Engineering', '', 'Meridian Industries', '1,001-5,000 employees',
+    'India', 'Industrial Automation', 'meridian.example', 'https://www.linkedin.com/in/diego-marin-4c8t/', 'auto'],
+  ['Lena', 'Fischer', 'CTO', '', 'Meridian Industries', '1,001-5,000 employees',
+    'India', 'Industrial Automation', 'meridian.example', 'https://www.linkedin.com/in/lena-fischer-2m6b/', 'auto'],
+  ['Priya', 'Kumar', 'Head of AI', 'priya@northwind.example', 'Northwind Labs', '51-200 employees',
+    'India', 'Research Services', 'northwind.example', '', 'review'],
+  ['Tom', 'Becker', 'CFO & Co-Founder', '', 'Northwind Labs', '51-200 employees',
+    'India', 'Research Services', 'northwind.example', 'https://www.linkedin.com/in/tom-becker-7q1d/', 'direct']
+].map(([firstName, lastName, designation, email, company, companySize, country, industry, website, linkedinUrl, status]) =>
+  ({ firstName, lastName, designation, email, company, companySize, country, industry, website, linkedinUrl, status, source: 'test' }));
 
 // ------------------------------------------------------------------ utils ----
 
@@ -346,14 +421,14 @@ console.log('loaded "' + loaded.name + '" as ' + extId +
   ' (found ' + ((Date.now() - loadStartedAt) / 1000).toFixed(1) + ' s after the first look; ' +
   'the browser was left alone for its first ' + Math.round(SETTLE_MS / 1000) + ' s)');
 
-/** Open one extension page and keep a handle on it. */
-async function openPage(path, width, height) {
+/** Open one extension page and keep a handle on it. `scale` is the pixel ratio it is drawn and captured at. */
+async function openPage(path, width, height, scale = 1) {
   const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
   await browser.send('Runtime.enable', {}, sessionId);
   await browser.send('Page.enable', {}, sessionId);
   await browser.send('Emulation.setDeviceMetricsOverride',
-    { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+    { width, height, deviceScaleFactor: scale, mobile: false }, sessionId);
   const errors = [];
   browser.on('Runtime.exceptionThrown', (p, sid) => {
     if (sid === sessionId) errors.push('exception: ' + ((p.exceptionDetails.exception && p.exceptionDetails.exception.description) || p.exceptionDetails.text));
@@ -380,8 +455,9 @@ async function openPage(path, width, height) {
       }
       return r.result.value;
     },
-    async shot(file) {
-      const { data } = await browser.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+    async shot(file, options = {}) {
+      const { data } = await browser.send('Page.captureScreenshot',
+        { format: 'png', ...options }, sessionId);
       writeFileSync(file, Buffer.from(data, 'base64'));
     },
     async close() { await browser.send('Target.closeTarget', { targetId }); }
@@ -1167,6 +1243,103 @@ try {
     !!panelDiag && panelDiag.findings.includes('export:ok'), JSON.stringify(panelDiag));
   check('side panel: no uncaught page errors', panel.errors.length === 0, panel.errors.join('\n'));
   await panel.close();
+
+  // ------------------------------------------------------- README pictures ----
+  // The real pages with the fictional job, for README. Off unless asked for:
+  //   $env:E2E_SHOTS=1; powershell -ExecutionPolicy Bypass -File tools\e2e.ps1
+  if (process.env.E2E_SHOTS) {
+    console.log('\n[README pictures]');
+    const screens = join(import.meta.dirname, '..', 'assets', 'screens');
+    mkdirSync(screens, { recursive: true });
+    const JPEG = { format: 'jpeg', quality: 90 };
+    const written = [];
+    const picture = async (page, name) => {
+      const file = join(screens, name + '.jpg');
+      await page.shot(file, JPEG);
+      written.push(name + '.jpg  ' + Math.round(statSync(file).size / 1024) + ' KB');
+    };
+    // A capture without the scrollbar, which the picture's edge would cut.
+    const hideScrollbars = (page, extra = '') => page.eval(`(() => {
+      const s = document.createElement('style');
+      s.textContent = '::-webkit-scrollbar{display:none!important}*{scrollbar-width:none!important}' + ${JSON.stringify(extra)};
+      document.head.appendChild(s); return true; })()`);
+    const settle = async (page, ms = 1000) => { await sleep(ms); await page.eval('document.fonts.ready.then(() => true)'); await sleep(200); };
+
+    // The popup is as tall as its content in the picture, so the Start button is whole.
+    const popupPage = await openPage('popup.html', 470, 664, 2);
+    await popupPage.go('chrome-extension://' + extId + '/popup.html');
+    await popupPage.eval('chrome.storage.local.clear().then(() => chrome.storage.local.set(' + JSON.stringify({ job: DEMO_JOB }) + '))');
+    await popupPage.reload();
+    await hideScrollbars(popupPage, 'body{max-height:none!important;overflow:hidden!important}');
+    await settle(popupPage);
+    await popupPage.eval(`(() => { const ta = document.getElementById('companyInput');
+      ta.value = ${JSON.stringify('https://www.linkedin.com/company/acme-corp/\nmeridian industries\nnorthwindlabs.io')};
+      ta.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await settle(popupPage, 400);
+    await picture(popupPage, 'popup');
+    await popupPage.close();
+
+    const popupResultsPage = await openPage('popup.html', 470, 600, 2);
+    await popupResultsPage.go('chrome-extension://' + extId + '/popup.html');
+    await hideScrollbars(popupResultsPage);
+    await settle(popupResultsPage, 700);
+    await popupResultsPage.eval("document.getElementById('cardResults').scrollIntoView({ block: 'start' })");
+    await settle(popupResultsPage, 500);
+    await picture(popupResultsPage, 'popup-results');
+    await popupResultsPage.close();
+
+    const resultsPage = await openPage('results.html', 1280, 940, 2);
+    await resultsPage.go('chrome-extension://' + extId + '/results.html');
+    await hideScrollbars(resultsPage);
+    await settle(resultsPage);
+    // What is below the card is empty page: both pictures are cut to the card.
+    const cardClip = () => resultsPage.eval(`(() => {
+      const c = document.querySelector('.results-main .card').getBoundingClientRect();
+      return { x: 0, y: 0, width: 1280, height: Math.ceil(c.bottom + 24), scale: 1 };
+    })()`);
+    const cardPicture = async (name) => {
+      const file = join(screens, name + '.jpg');
+      await resultsPage.shot(file, { ...JPEG, clip: await cardClip() });
+      written.push(name + '.jpg  ' + Math.round(statSync(file).size / 1024) + ' KB');
+    };
+    await cardPicture('results');
+    await resultsPage.eval(pickRole('resRole', 'cto'));
+    await settle(resultsPage, 500);
+    await cardPicture('results-cto');
+    await resultsPage.eval(pickRole('resRole', ''));
+    await resultsPage.eval(click('btnTroubleshoot'));
+    await settle(resultsPage, 1300);
+    await picture(resultsPage, 'troubleshoot');
+    await resultsPage.close();
+
+    // The profile-search section of Settings, cut to the section.
+    const settingsPage = await openPage('popup.html', 470, 760, 2);
+    await settingsPage.go('chrome-extension://' + extId + '/popup.html#search');
+    await hideScrollbars(settingsPage);
+    await settle(settingsPage, 1300);
+    const section = await settingsPage.eval(`(() => {
+      const head = document.getElementById('profileSearchHead').getBoundingClientRect();
+      const test = document.getElementById('btnTestSearch').getBoundingClientRect();
+      return { x: 0, y: Math.max(0, Math.floor(head.top) - 22), width: 470, height: Math.ceil(test.bottom - head.top + 30), scale: 1 };
+    })()`);
+    const settingsFile = join(screens, 'settings-search.jpg');
+    await settingsPage.shot(settingsFile, { ...JPEG, clip: section });
+    written.push('settings-search.jpg  ' + Math.round(statSync(settingsFile).size / 1024) + ' KB');
+    await settingsPage.close();
+
+    // Ten fixed columns, 1216 px of table: the picture has to be that wide.
+    const workspacePage = await openPage('sidepanel.html', 1260, 470, 2);
+    await workspacePage.go('chrome-extension://' + extId + '/sidepanel.html');
+    await workspacePage.eval('chrome.storage.local.set(' + JSON.stringify({ 'workspace.rows': DEMO_ROWS }) + ')');
+    await workspacePage.reload();
+    await hideScrollbars(workspacePage);
+    await settle(workspacePage);
+    await picture(workspacePage, 'workspace');
+    await workspacePage.close();
+
+    for (const line of written) console.log('  ' + line);
+    check('README pictures were written', written.length === 7, written.join('; '));
+  }
 } catch (e) {
   check('the run completed without a harness error', false, e && e.message);
 } finally {
