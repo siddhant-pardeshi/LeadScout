@@ -10,17 +10,20 @@ import {
   isBlankRecord
 } from './lib/records.js';
 import { readCsv } from './lib/diagnose.js';
+import { hasRole, roleForSearch, roleLabel } from './lib/designations.js';
+import { fillRoleSelect } from './lib/role-select.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
-import { openTroubleshoot } from './lib/troubleshoot.js';
+import { activeSearchProvider } from './lib/search.js';
+import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
 
-import { installGuard, on, onInput, missingBindings } from './lib/ui-guard.js';
+import { installGuard, on, onInput, onChange, missingBindings } from './lib/ui-guard.js';
 installGuard('sidepanel');
 const $ = (id) => document.getElementById(id);
 const STORE_KEY = 'workspace.rows';
 const PENDING_KEY = 'workspacePending';
 const MAX_ROWS = 1000;
 
-const state = { rows: [], search: '', resolving: false, armed: false };
+const state = { rows: [], search: '', role: '', resolving: false, armed: false };
 
 // ------------------------------------------------------------------ utils --
 
@@ -86,12 +89,22 @@ function withIds(list) {
   return list.map(r => ({ ...r, id: crypto.randomUUID() }));
 }
 
+/**
+ * The rows the designation list and the filter box leave. A filter that is
+ * exactly a role — "CTO", "VP" — finds every row in that role however the
+ * designation is spelled, the same way the results pages do.
+ */
 function visibleRows() {
   const q = state.search.trim().toLowerCase();
-  if (!q) return state.rows;
-  return state.rows.filter(r =>
-    [r.firstName, r.lastName, r.company, r.designation, r.email, r.country, r.industry, r.linkedinUrl]
-      .join(' ').toLowerCase().includes(q));
+  if (!q && !state.role) return state.rows;
+  const named = roleForSearch(q);
+  return state.rows.filter(r => {
+    if (state.role && !hasRole(r, state.role)) return false;
+    if (!q) return true;
+    const hay = [r.firstName, r.lastName, r.company, r.designation, r.email, r.country, r.industry, r.linkedinUrl]
+      .join(' ').toLowerCase();
+    return hay.includes(q) || (!!named && hasRole(r, named));
+  });
 }
 
 // ------------------------------------------------------------------ stats --
@@ -199,6 +212,9 @@ function linkIcon(href, title, glyph) {
 function render() {
   const tbody = $('tbody');
   tbody.innerHTML = '';
+  // The designation list is built from every row; a role that no row names any
+  // more is let go here.
+  state.role = fillRoleSelect($('role'), state.rows, state.role);
   const rows = visibleRows();
   $('empty').style.display = state.rows.length ? 'none' : 'block';
   if (!state.rows.length) {
@@ -207,7 +223,9 @@ function render() {
   } else if (!rows.length) {
     $('empty').style.display = 'block';
     $('empty').querySelector('h2').textContent = 'No rows match this filter';
-    $('empty').querySelector('p').textContent = 'Clear the filter box to see all ' + state.rows.length + ' rows.';
+    $('empty').querySelector('p').textContent = state.role
+      ? 'Choose "All designations" and clear the filter box to see all ' + state.rows.length + ' rows.'
+      : 'Clear the filter box to see all ' + state.rows.length + ' rows.';
     return;
   }
 
@@ -381,7 +399,7 @@ async function gatherFacts() {
     guardError: (document.getElementById('ls-guard-banner') || {}).textContent || '',
     missingBindings: missingBindings(),
     job: { results: [{ id: 'workspace', people: state.rows.map(toPerson) }], queue: [] },
-    ui: { filter: 'all', search: state.search },
+    ui: { filter: 'all', search: state.search, role: roleLabel(state.role) },
     comps: [{ id: 'workspace', people: inView.map(toPerson) }],
     allResults: [{ id: 'workspace', people: state.rows.map(toPerson) }],
     csv: csv,
@@ -390,7 +408,9 @@ async function gatherFacts() {
       resolveProfiles: true,
       provider: provider,
       hasKey: provider === 'none' ? false : !!keys[provider],
-      hunterKey: !!keys.hunter
+      hunterKey: !!keys.hunter,
+      searchProvider: saved.searchProvider || 'serper',
+      searchKey: !!activeSearchProvider(saved)
     },
     clipboardOk: clipboardOk,
     now: Date.now()
@@ -407,8 +427,13 @@ function openTroubleshootPanel() {
         toast('On the extensions page, click ↻ on LeadScout', true);
       },
       // The workspace's counterpart of refreshing: look up missing profiles.
-      'reset-filters': () => { state.search = ''; $('search').value = ''; render(); },
-      'refresh-all': () => resolveMissing()
+      'reset-filters': () => { state.search = ''; state.role = ''; $('search').value = ''; render(); },
+      'refresh-all': () => resolveMissing(),
+      // Settings live in the popup; "#search" makes it open at the profile search.
+      'open-settings': () => {
+        closeTroubleshoot();
+        try { chrome.tabs.create({ url: chrome.runtime.getURL('popup.html#search') }); } catch (e) { /* no tab API */ }
+      }
     }
   });
 }
@@ -480,6 +505,10 @@ on('btnClear', () => armClear($('btnClear')));
 
 onInput('search', (e) => {
   state.search = e.target.value;
+  render();
+});
+onChange('role', (e) => {
+  state.role = e.target.value;
   render();
 });
 

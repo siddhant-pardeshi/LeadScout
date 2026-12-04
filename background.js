@@ -15,7 +15,8 @@ import { DEFAULT_SETTINGS, PROVIDERS } from './lib/parse.js';
 import { normalizeKeyMeta } from './lib/keys.js';
 import {
   slugFromUrl, titleCaseSlug, decodeBingUrl, parseProfileTitle, linkedinHandle,
-  isLinkedInProfile, companyMatch, companyMatchPartial, emailFor, domainFromWebsite,
+  isLinkedInProfile, linkedinUrlForExport, exportablePeople,
+  companyMatch, companyMatchPartial, emailFor, domainFromWebsite,
   extractSizeFromText, overlapTokens, kebabName, slugScore, looseResolveMatch,
   roleCurrency, matchHunterEmail, cell, nameEvidence, officialLeadershipCandidate, resolveTargets,
   inferWebsiteFromSerp, officialPageCandidate, classifyOutcome, domainMatchesCompany, websiteCandidates,
@@ -26,7 +27,8 @@ import { aiResearch, aiTestKey } from './lib/ai.js';
 import { hunterDomainSearch } from './lib/hunter.js';
 import { extractBingResults, extractLinkedInCompany, extractOfficialLeadership } from './lib/extract.js';
 import { extractPageLeads } from './content.js';
-import { normalizeRecord, linkedinSearchQueries, pickProfileResult } from './lib/records.js';
+import { normalizeRecord, linkedinSearchQueries, pickProfileResult, resultMentionsName, unprovenProfile } from './lib/records.js';
+import { SEARCH_PROVIDERS, SEARCH_TEST_QUERY, activeSearchProvider, searchRequest, readSearchAnswer, searchTestOutcome } from './lib/search.js';
 
 // ------------------------------------------------------------ app state ----
 
@@ -34,10 +36,12 @@ let SETTINGS = { ...DEFAULT_SETTINGS, keys: { ...DEFAULT_SETTINGS.keys } };
 const S = {
   job: {
     running: false, paused: false, cursor: 0, queue: [], results: [],
-    startedAt: null, finishedAt: null, attention: null, perCompanyMs: 0, doneCount: 0
+    startedAt: null, finishedAt: null, attention: null, perCompanyMs: 0, doneCount: 0,
+    finding: null
   },
   busy: false,
   runId: 0,
+  findGen: 0,
   tabBing: null,
   tabLI: null,
   tabOfficial: null,
@@ -311,8 +315,11 @@ function peopleFromSerp(serp, companyName, allowPartial) {
     ? (hay) => companyMatch(hay, companyName) || companyMatchPartial(hay, companyName)
     : (hay) => companyMatch(hay, companyName);
   for (const r of serp) {
-    const url = r.url || '';
-    if (!isLinkedInProfile(url)) { stats.rejected.not_profile++; continue; }
+    // One rule for the address, applied here, once: what is stored is exactly
+    // what the grid shows and the CSV writes. A sub-page of a profile, a /pub/
+    // address and a country host all become the same canonical profile URL.
+    const url = linkedinUrlForExport(r.url);
+    if (!url) { stats.rejected.not_profile++; continue; }
     stats.profileResultCount++;
     const handle = linkedinHandle(url);
     if (!handle) { stats.rejected.bad_profile_url++; continue; }
@@ -393,6 +400,16 @@ function mergeEvidencePeople(base, additional) {
       // A LinkedIn profile remains the preferred link, but keep the official
       // evidence URL as a second proof point when it exists.
       if (!existing.evidenceUrl && p.evidenceUrl) existing.evidenceUrl = p.evidenceUrl;
+      // A profile link the company published for this person fills an empty
+      // address. An address already found in search is the stronger value and
+      // is never replaced.
+      const published = linkedinUrlForExport(p.profileUrl);
+      if (published && !linkedinUrlForExport(existing.url)) {
+        existing.url = published;
+        existing.handle = linkedinHandle(published);
+        existing.urlVerified = false;
+        existing.linkedinSource = 'official-page';
+      }
       continue;
     }
     base.push(p);
@@ -445,7 +462,7 @@ function buildReviewOutcome(comp) {
 }
 
 function mergeAiPeople(base, aiPeople, serp, companyName) {
-  const serpHandles = new Set((serp || []).map(r => linkedinHandle(r.url)).filter(Boolean));
+  const serpProfiles = new Set((serp || []).map(r => linkedinUrlForExport(r.url)).filter(Boolean));
   let dropped = 0;
   for (const p of (aiPeople || [])) {
     if (!p || !p.name) continue;
@@ -456,18 +473,19 @@ function mergeAiPeople(base, aiPeople, serp, companyName) {
     const name = cell(p.name).slice(0, 120);
     if (!name) continue;
     let desig = cell(p.designation).slice(0, 120);
-    let url = String(p.linkedin_url || '').trim();
-    if (url && !isLinkedInProfile(url)) url = '';
+    // The model may repeat an address that this company's own search results
+    // contain, and nothing else. One it composed itself is discarded here.
+    let url = linkedinUrlForExport(p.linkedin_url);
     const handle = url ? linkedinHandle(url) : null;
-    if (handle && !serpHandles.has(handle)) url = '';      // never keep an unverifiable URL
-    const verified = !!(handle && serpHandles.has(handle) && url);
+    if (url && !serpProfiles.has(url)) url = '';      // never keep an unverifiable URL
+    const verified = !!(url && handle);
 
     // v1.4.1 anti-hallucination gate: the model's output is only a proposal.
     // A person is kept when this company's own corpus mentions them; the role
     // then comes from that result, never from the model's "current" claim.
     let evidence = null;
     if (verified) {
-      const idx = (serp || []).findIndex(r => linkedinHandle(r.url) === handle);
+      const idx = (serp || []).findIndex(r => linkedinUrlForExport(r.url) === url);
       if (idx !== -1) {
         const r = serp[idx];
         const role = roleCurrency(companyMatch(r.title || '', companyName),
@@ -488,6 +506,15 @@ function mergeAiPeople(base, aiPeople, serp, companyName) {
     if (existing) {
       if (!existing.designation && desig) existing.designation = desig;
       existing.confidence = Math.min(1, Math.max(existing.confidence, Number(p.confidence) || 0.5));
+      // A leader the company page named without a link gets the profile this
+      // company's search results hold for the same name — and never loses one.
+      if (verified && !linkedinUrlForExport(existing.url)) {
+        existing.url = url;
+        existing.handle = handle;
+        existing.urlVerified = true;
+        existing.linkedinSource = 'search';
+        if (existing.sourceType !== 'linkedin') existing.sourceType = 'linkedin';
+      }
       continue;
     }
     const cls = classifyDesignation(desig || '');
@@ -700,7 +727,16 @@ async function readOfficialLeadership(website, companyName) {
           pageTitle: out.title || ''
         }, officialWebsite, companyName);
         if (!validated) { stats.rejected.no_explicit_current_leader++; continue; }
-        if (people.some(p => p.name.toLowerCase() === validated.name.toLowerCase())) continue;
+        const same = people.find(p => p.name.toLowerCase() === validated.name.toLowerCase());
+        if (same) {
+          // The page names this leader a second time, now with a profile link.
+          const published = linkedinUrlForExport(validated.profileUrl);
+          if (published && !linkedinUrlForExport(same.url)) {
+            same.url = published;
+            same.linkedinSource = 'official-page';
+          }
+          continue;
+        }
         people.push({
           ...validated,
           // The company page may link this person's real profile. Keep it, but
@@ -1183,20 +1219,10 @@ async function closeWorkerTabs() {
 
 // ------------------------------------------------- workspace / capture ----
 
-const PROFILE_URL_RE = /^https?:\/\/(?:[a-z]{2,3}\.)?linkedin\.com\/(?:in|pub)\/[^/?#]+/i;
 const CAPTURE_MENU_ID = 'leadscout-capture';
 const RESOLVE_GAP_MS = 1900;
 let lastResolveAt = 0;
 let resolveChain = Promise.resolve();
-
-function cleanProfileUrl(url) {
-  const m = String(url || '').match(PROFILE_URL_RE);
-  if (!m) return '';
-  try {
-    const u = new URL(m[0]);
-    return 'https://www.linkedin.com' + u.pathname.replace(/\/+$/, '') + '/';
-  } catch (e) { return ''; }
-}
 
 /** Serialize resolver lookups and keep them at least ~1.9s apart. */
 function paceResolve(task) {
@@ -1238,85 +1264,315 @@ async function searchProfilesOnce(query) {
 }
 
 /**
- * Tier 2: search for the exact person and accept only a /in/ or /pub/ result
- * whose own title or snippet contains every name token.  Anything weaker is
- * returned as "needs review" — a profile URL is never constructed.
+ * One query put to the saved search key. Never throws: the caller always gets
+ * an answer it can act on. A key that is not accepted, an allowance that is
+ * used up or a service that cannot be read comes back as that state, and the
+ * lookup then reads Bing's page as it did before a key existed.
  */
-async function resolveLinkedInRecord(record) {
+async function searchWithKey(provider, key, query) {
+  let request;
+  try { request = searchRequest(provider, key, query); } catch (e) {
+    return { state: 'error', results: [], message: String((e && e.message) || e) };
+  }
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const res = await fetch(request.url, { ...request.init, signal: ctl.signal });
+    let json = null;
+    try { json = await res.json(); } catch (e) { json = null; }
+    return readSearchAnswer(provider, res.status, json);
+  } catch (e) {
+    const label = (SEARCH_PROVIDERS[provider] || {}).label || 'The search service';
+    return { state: 'error', results: [], message: label + ' could not be reached. Check the connection.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Tier 2: search for the exact person and accept only a /in/ or /pub/ result
+ * whose own headline is that name at this company.  Anything weaker is
+ * returned as "needs review" — a profile URL is never constructed.
+ *
+ * Each query goes to the saved search key first, when there is one: a search
+ * API answers the same way from any network. Bing's own results page is read
+ * only without a key, or when the key did not work. Whichever answered is
+ * reported as `source`, so a cell can say where its address came from.
+ * `aborted` is checked between the two queries so a pass that has been
+ * superseded (research was started) stops touching the shared search tab.
+ */
+async function resolveLinkedInRecord(record, aborted) {
   const rec = normalizeRecord(record);
   if (rec.linkedinUrl) return { status: 'direct', url: rec.linkedinUrl, state: 'already' };
   const queries = linkedinSearchQueries(rec);
   if (!queries.length) return { status: 'review', url: '', state: 'no_name' };
   return paceResolve(async () => {
     // Two queries at most: the plain name query yields the profile, the
-    // company-qualified one is a narrower retry when the first is ambiguous.
-    let last = { state: 'no_match', query: queries[0] };
+    // next one (the name without a middle initial, or the company) is a
+    // narrower retry when the first is ambiguous.
+    let last = { query: queries[0] };
+    let mentioned = false;     // some result names this person
+    let anyResults = false;    // a results page answered at all
+    let unproven = false;      // a same-name profile that names no company
+    let keyError = '';         // the saved search key did not work
+    let source = 'bing';       // where the last answer came from
+    const provider = activeSearchProvider(SETTINGS);
     for (const query of queries.slice(0, 2)) {
-      const out = await searchProfilesOnce(query);
-      if (out.state !== 'ok') return { status: 'review', url: '', state: out.state, query };
+      if (aborted && aborted()) return { status: 'review', url: '', state: 'stopped' };
+      let out = null;
+      if (provider) {
+        const answer = await searchWithKey(provider, SETTINGS.keys[provider], query);
+        if (answer.state === 'ok') {
+          out = { state: answer.results.length ? 'ok' : 'empty', results: answer.results, source: provider };
+        } else {
+          keyError = keyError || answer.message;
+        }
+      }
+      if (!out) out = { ...(await searchProfilesOnce(query)), source: 'bing' };
+      if (out.state !== 'ok' && out.state !== 'empty') {
+        return { status: 'review', url: '', state: out.state, query, source: out.source, keyError };
+      }
       const url = pickProfileResult(out.results, rec);
-      if (url) return { status: 'auto', url, state: 'ok', query };
+      if (url) return { status: 'auto', url, state: 'ok', query, source: out.source };
+      source = out.source;
+      anyResults = anyResults || out.results.length > 0;
+      mentioned = mentioned || out.results.some(r => resultMentionsName(r, rec));
+      unproven = unproven || !!unprovenProfile(out.results, rec);
       last = {
-        state: 'no_match', query,
+        query,
         resultCount: out.results.length,
         firstTitle: String((out.results[0] && out.results[0].title) || '').slice(0, 90)
       };
     }
-    return { status: 'review', url: '', state: last.state, query: last.query, resultCount: last.resultCount, firstTitle: last.firstTitle };
+    // Three different "nothing to use", kept apart because they mean
+    // different things to the user: the person was searched for and no
+    // profile of theirs came up; the page had nothing to do with the name;
+    // or there were no results at all.
+    return {
+      status: 'review', url: '', query: last.query, source, keyError,
+      state: mentioned ? 'no_match' : (anyResults ? 'unrelated' : 'empty'),
+      resultCount: last.resultCount, firstTitle: last.firstTitle,
+      unproven
+    };
   });
 }
 
 /**
- * Fill blank profile URLs with the same strict, paced lookup the workspace uses.
- * Official leadership pages frequently name people without linking them, so
- * without this the CSV's LINKEDIN_URL column stays empty.  Bounded per company,
- * and aborted for the rest of the run if Bing starts refusing.
+ * One paced lookup for one person. A found address is written to the record
+ * exactly as the CSV will hold it, and never over an address already there.
+ * The reason a person still has none is kept in `resolveState` for the grid,
+ * and where a found address came from in `foundBy`.
  */
-async function resolveCompanyProfiles(comp) {
-  const out = { attempts: 0, resolved: 0, state: 'off' };
-  if (SETTINGS.resolveProfiles === false) return out;
-  const max = SETTINGS.maxResolvePerCompany == null ? 6 : SETTINGS.maxResolvePerCompany;
-  const targets = resolveTargets(comp.people, max);
-  if (!targets.length) { out.state = 'none'; return out; }
-  out.state = 'ok';
-  let strikes = 0;
-  for (const person of targets) {
-    if (S.resolveStop) { out.state = 'blocked'; break; }
-    if (!S.job.running || S.job.paused) { out.state = 'paused'; break; }
-    out.attempts += 1;
-    let res;
-    try {
-      res = await resolveLinkedInRecord({
-        name: person.name, company: comp.name || comp.input, linkedinUrl: person.url
-      });
-    } catch (e) {
-      res = { status: 'review', url: '', state: 'error' };
-    }
-    if (res && res.status === 'auto' && res.url) {
-      person.url = res.url;
-      person.urlVerified = false;
+async function lookupPersonProfile(comp, person, aborted) {
+  let res;
+  try {
+    res = await resolveLinkedInRecord({ name: person.name, company: comp.name || comp.input, linkedinUrl: person.url }, aborted);
+  } catch (e) {
+    res = { status: 'review', url: '', state: 'error' };
+  }
+  if (res.state === 'stopped') return res;
+  // Which index answered, for the cell's tooltip when an address was not found.
+  person.searchedBy = res.source || 'bing';
+  if (res.status === 'auto' && res.url) {
+    const found = linkedinUrlForExport(res.url);
+    if (found && !linkedinUrlForExport(person.url)) {
+      person.url = found;
+      person.urlVerified = false;        // a search hit, not a loaded profile
       person.linkedinSource = 'search';
-      person.resolveState = 'auto';
+      person.foundBy = res.source || 'bing';
+    }
+    person.resolveState = 'auto';
+    person.resolveDetail = '';
+    return res;
+  }
+  person.resolveState = res.state || 'review';
+  // Kept for the grid: "a same-name profile exists but names no company".
+  person.resolveDetail = res.unproven ? 'unproven' : '';
+  return res;
+}
+
+// Lookup outcomes that mean "Bing is not giving a usable answer right now".
+// Two of these in a row stop the pass for everyone.
+const NOT_ANSWERING = new Set(['captcha', 'consent', 'error', 'unrelated']);
+
+/**
+ * Look up each person in turn. Two refusals in a row — a human check, a
+ * consent screen, an unreadable page, a page unrelated to the name — stop the
+ * pass for everyone: Bing is not giving usable answers, and the cells stay
+ * empty instead of being filled with guesses or labelled for good.
+ * `mustStop` is checked before every lookup; `onOne` runs after.
+ */
+async function lookupPeople(comp, targets, out, mustStop, onOne) {
+  let strikes = 0;
+  out.reason = '';
+  out.keyError = '';           // the saved search key did not work, and why
+  for (const person of targets) {
+    if (mustStop()) { out.state = 'stopped'; return out; }
+    out.attempts += 1;
+    const res = await lookupPersonProfile(comp, person, mustStop);
+    if (onOne) await onOne();
+    if (res.state === 'stopped') { out.attempts -= 1; out.state = 'stopped'; return out; }
+    if (res.keyError) out.keyError = out.keyError || res.keyError;
+    if (res.status === 'auto' && res.url) {
       out.resolved += 1;
       strikes = 0;
       continue;
     }
-    person.resolveState = (res && res.state) || 'review';
-    if (res && (res.state === 'captcha' || res.state === 'consent' || res.state === 'error')) {
+    if (NOT_ANSWERING.has(res.state)) {
       strikes += 1;
-      if (strikes >= 2) {
-        S.resolveStop = true;
-        out.state = 'blocked';
-        // Tell the user why URLs stopped appearing instead of failing silently.
-        S.job.attention = 'Bing needs a human check before LinkedIn profiles can be looked up. Complete it in the Bing tab, then press Resume.';
-        notify('ls-resolve', 'Profile lookup stopped', 'Bing needs a human check — complete it in the Bing tab, then Resume.');
-        await persist();
-        break;
-      }
+      if (strikes >= 2) { out.state = 'blocked'; out.reason = res.state; return out; }
     } else {
       strikes = 0;
     }
   }
+  return out;
+}
+
+/** How many people one company may have looked up per pass. Bounded by design. */
+function resolveCap() {
+  return Math.max(0, Math.min(10, Number(SETTINGS.maxResolvePerCompany ?? 6) || 0));
+}
+
+/**
+ * The notification text for a lookup that was stopped by Bing. Inside a run
+ * the button only appears once the research is over, so the advice differs.
+ */
+function lookupStoppedNote(reason, inRun) {
+  const when = inRun ? ' after the research has finished' : ' later';
+  if (reason === 'error') {
+    return 'Bing could not be read, so the LinkedIn lookup stopped. Check that Bing opens in a tab, ' +
+      'then press Find missing LinkedIn URLs' + when + '.';
+  }
+  if (reason === 'unrelated') {
+    return 'Bing answered with results unrelated to the names — which is how Bing answers while it limits ' +
+      'automated searches — so the LinkedIn lookup stopped. Add a profile search key in Settings, or press ' +
+      'Find missing LinkedIn URLs' + when + '.';
+  }
+  return 'Bing needs a human check, so the LinkedIn lookup stopped. Complete it in the Bing tab, ' +
+    'then press Find missing LinkedIn URLs' + when + '.';
+}
+
+function bingCheckMessage(reason) {
+  if (reason === 'error') {
+    return 'Bing\u2019s results could not be read, so the LinkedIn lookup stopped. Check that Bing opens in a tab, then press Find missing LinkedIn URLs.';
+  }
+  if (reason === 'unrelated') {
+    return 'Bing is answering with results that have nothing to do with the names being searched — which is how ' +
+      'Bing answers while it limits automated searches from a network — so the LinkedIn lookup stopped. Nothing ' +
+      'is filled from a page like that. Add a profile search key in Settings so the lookup does not depend on ' +
+      'Bing, or try again later with Find missing LinkedIn URLs.';
+  }
+  return 'Bing needs a human check before LinkedIn profiles can be looked up. Complete it in the Bing tab, then press Find missing LinkedIn URLs.';
+}
+
+/**
+ * Fill blank profile URLs inside a run, with the same strict, paced lookup the
+ * workspace uses. Official leadership pages frequently name people without
+ * linking them, so without this the CSV's LINKEDIN_URL column stays empty.
+ * Bounded per company, and aborted for the rest of the run if Bing refuses.
+ */
+async function resolveCompanyProfiles(comp) {
+  const out = { attempts: 0, resolved: 0, state: 'off' };
+  if (SETTINGS.resolveProfiles === false) return out;
+  const targets = resolveTargets(exportablePeople(comp), resolveCap());
+  if (!targets.length) { out.state = 'none'; return out; }
+  out.state = 'ok';
+  await lookupPeople(comp, targets, out,
+    () => S.resolveStop || !S.job.running || S.job.paused);
+  // Stopped because Bing already refused earlier in this run, or because the
+  // queue was paused — two different things for the grid and for Troubleshoot.
+  if (out.state === 'stopped') out.state = S.resolveStop ? 'blocked' : 'paused';
+  // Kept for Troubleshoot: the lookup read Bing's page because the key did not work.
+  if (out.keyError) S.job.searchKeyError = out.keyError;
+  if (out.state === 'blocked' && !S.resolveStop) {
+    S.resolveStop = true;
+    // Tell the user why URLs stopped appearing instead of failing silently.
+    S.job.attention = bingCheckMessage(out.reason);
+    notify('ls-resolve', 'Profile lookup stopped', lookupStoppedNote(out.reason, true));
+    await persist();
+  }
+  return out;
+}
+
+/**
+ * "Find missing LinkedIn URLs": the same strict, paced lookup for the people
+ * already on screen who have no address. Research is not run again.
+ *
+ *  - bounded by the same per-company cap, so one press is predictable;
+ *  - every person is searched once per result — a finished miss is final, so
+ *    a second press continues with the people not tried yet;
+ *  - stopped for everyone as soon as Bing refuses twice, and the user is told.
+ */
+async function findMissingProfiles() {
+  if (S.job.paused) return { ok: false, error: 'Research is paused — resume it or stop it before looking up profiles.' };
+  if (S.job.running) {
+    return { ok: false, error: 'Research is still running — the lookup starts once it has finished.' };
+  }
+  if (S.job.finding) return { ok: false, error: 'A lookup is already running.' };
+  const comps = (S.job.results || []).filter(c => c.status === 'done');
+  const cap = resolveCap();
+  const plan = [];
+  for (const comp of comps) {
+    const targets = resolveTargets(exportablePeople(comp), cap);
+    if (targets.length) plan.push({ comp, targets });
+  }
+  const withoutAddress = () => comps.reduce((n, c) => n + exportablePeople(c).filter(p => !linkedinUrlForExport(p.url)).length, 0);
+  const untried = () => comps.reduce((n, c) => n + resolveTargets(exportablePeople(c), cap).length, 0);
+  const out = { ok: true, state: 'none', attempts: 0, resolved: 0, stillMissing: 0, leftToTry: 0, keyError: '' };
+  if (!plan.length) { out.stillMissing = withoutAddress(); return out; }
+  const myGen = ++S.findGen;
+  const total = plan.reduce((n, p) => n + p.targets.length, 0);
+  S.job.finding = { total, done: 0 };
+  S.job.attention = null;
+  // What this pass found out about the saved search key, if there is one.
+  S.job.searchKeyError = null;
+  out.state = 'ok';
+  startHeartbeat();
+  await persist();
+  try {
+    for (const { comp, targets } of plan) {
+      const superseded = () => myGen !== S.findGen || S.job.running;
+      if (!comp.discovery) comp.discovery = makeDiscovery();
+      const seen = comp.discovery.resolve || {};
+      const part = await lookupPeople(comp, targets, { attempts: 0, resolved: 0, state: 'ok' }, superseded, async () => {
+        S.job.finding = { total, done: (S.job.finding && S.job.finding.done || 0) + 1 };
+        await persist();
+      });
+      out.keyError = out.keyError || part.keyError;
+      // Keep the per-company record the grid and Troubleshoot already read.
+      comp.discovery.resolve = {
+        attempts: Number(seen.attempts || 0) + part.attempts,
+        resolved: Number(seen.resolved || 0) + part.resolved,
+        state: part.state === 'stopped' ? (seen.state === 'off' ? 'none' : seen.state) : part.state,
+        reason: part.state === 'blocked' ? part.reason : ''
+      };
+      out.attempts += part.attempts;
+      out.resolved += part.resolved;
+      if (part.state === 'blocked' || part.state === 'stopped') { out.state = part.state; out.reason = part.reason; break; }
+    }
+  } finally {
+    if (myGen === S.findGen) {
+      S.job.finding = null;
+      S.job.searchKeyError = out.keyError || null;
+      if (out.state === 'blocked') {
+        S.job.attention = bingCheckMessage(out.reason);
+        notify('ls-resolve', 'Profile lookup stopped', lookupStoppedNote(out.reason, false));
+      } else if (out.keyError) {
+        // The pass ran on Bing's page although a key is saved: say so, or the
+        // key looks like it is working.
+        S.job.attention = out.keyError + ' Bing was used instead.';
+      }
+      // Research may have been started meanwhile; then its own tabs and
+      // heartbeat are in use and must be left alone.
+      if (!S.job.running) {
+        stopHeartbeat();
+        await closeWorkerTabs();
+      }
+      await persist();
+    }
+  }
+  out.stillMissing = withoutAddress();
+  out.leftToTry = untried();
   return out;
 }
 
@@ -1363,8 +1619,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       } else if (msg.type === 'workspace:resolve') {
         const resolved = await resolveLinkedInRecord(msg.record || {});
         sendResponse({ ok: true, ...resolved });
+      } else if (msg.type === 'findMissing') {
+        // An explicit press: the bounded lookup runs on the results that are
+        // already there, and nothing is researched again.
+        await loadAll();
+        sendResponse(await findMissingProfiles());
       } else if (msg.type === 'start') {
         await loadAll();
+        // A lookup in flight gives up its search tab to the new run.
+        S.findGen += 1;
+        S.job.finding = null;
         const items = (msg.items || []).map((it, i) => ({
           id: 'c' + Date.now() + '_' + i,
           type: it.type, slug: it.slug || null, name: it.name || null,
@@ -1379,6 +1643,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         S.job.paused = false;
         S.resolveStop = false;
         S.job.attention = null;
+        S.job.searchKeyError = null;
         S.job.startedAt = Date.now();
         S.job.finishedAt = null;
         S.job.doneCount = 0;
@@ -1418,12 +1683,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         S.job.running = false;
         S.job.paused = false;
         S.job.finishedAt = Date.now();
+        S.findGen += 1;
+        S.job.finding = null;
         stopHeartbeat();
         await closeWorkerTabs();
         await persist();
         setBadge();
         sendResponse({ ok: true });
       } else if (msg.type === 'clearResults') {
+        S.findGen += 1;
+        S.job.finding = null;
         S.job.queue = [];
         S.job.results = [];
         S.job.cursor = 0;
@@ -1476,6 +1745,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await loadAll();
         const out = await aiTestKey(msg.provider, SETTINGS);
         sendResponse({ ok: true, message: out });
+      } else if (msg.type === 'testSearch') {
+        // "Test profile search": one real query through the saved key.
+        await loadAll();
+        const provider = SEARCH_PROVIDERS[msg.provider] ? msg.provider : activeSearchProvider(SETTINGS);
+        const key = provider ? (SETTINGS.keys || {})[provider] : '';
+        if (!provider) sendResponse({ ok: false, error: 'Pick a profile search provider and save its key first.' });
+        else if (!key) sendResponse({ ok: false, error: 'No ' + SEARCH_PROVIDERS[provider].label + ' key saved.' });
+        else sendResponse(searchTestOutcome(provider, await searchWithKey(provider, key, SEARCH_TEST_QUERY)));
       }
     } catch (e) {
       sendResponse({ ok: false, error: String(e.message || e) });
@@ -1541,6 +1818,12 @@ if (chrome.contextMenus) {
 // Service-worker restart recovery: resume an interrupted job automatically.
 (async () => {
   await loadAll();
+  if (S.job.finding) {
+    // The worker was restarted in the middle of a lookup. What it found is
+    // saved; the rest waits for the button, so no search runs unasked.
+    S.job.finding = null;
+    await persist();
+  }
   if (S.job.running) {
     // anything stuck in 'working' when the worker died goes back to queued
     for (const q of S.job.queue) if (q.status === 'working') q.status = 'queued';

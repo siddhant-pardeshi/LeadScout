@@ -1,8 +1,12 @@
 // LeadScout — popup controller (part 1: helpers, state, progress)
 
-import { DEFAULT_SETTINGS, parseInputs, buildCSV, exportRowCount, fmtEta, exportablePeople,
-  splitProspectName, linkedinUrlForExport, websiteNameForExport } from './lib/parse.js';
+import { DEFAULT_SETTINGS, parseInputs, buildCSV, exportRowCount, fmtEta, exportablePeople, CRM_EXPORT_HEADERS,
+  splitProspectName, linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
+  findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { KEY_PROVIDERS, KEY_LABELS, normalizeKeyMeta, keyStatus, fmtDate, localDateStr, isDateStr } from './lib/keys.js';
+import { activeSearchProvider, SEARCH_PROVIDERS } from './lib/search.js';
+import { rowMatches, roleLabel, noMatchNote } from './lib/designations.js';
+import { fillRoleSelect } from './lib/role-select.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
 import { extractLinkedInCompany } from './lib/extract.js';
 import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
@@ -14,10 +18,12 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const keyInputId = (p) => 'setKey' + cap(p);
 const keyExpId = (p) => 'setExp' + cap(p);
 const keyStatusId = (p) => 'keyStatus' + cap(p);
+// The search providers the profile lookup can use; "bing" is the no-key choice.
+const SEARCH_PROVIDER_IDS = Object.keys(SEARCH_PROVIDERS);
 
 let settings = { ...DEFAULT_SETTINGS, keys: { ...DEFAULT_SETTINGS.keys } };
 let job = null;
-const ui = { filter: 'all', search: '', pollTimer: null };
+const ui = { filter: 'all', search: '', role: '', pollTimer: null };
 const clearArm = { provider: '', timer: null };
 
 function toast(msg, ms = 1800) {
@@ -106,7 +112,8 @@ async function refresh() {
   job = st.job || job;
   renderProgress();
   renderResults(false);
-  if (!job || (!job.running && !job.paused)) stopPolling();
+  // Keep following while research runs, is paused, or a profile lookup is in flight.
+  if (!job || (!job.running && !job.paused && !job.finding)) stopPolling();
 }
 
 function applyTheme() {
@@ -250,24 +257,6 @@ function flattenRows() {
   return rows;
 }
 
-function rowMatches(r, filter, search) {
-  const cat = r.p ? r.p.cat : 'review';
-  if (filter === 'unverified') {
-    if (r.kind !== 'person') return false;
-    if (r.p.urlVerified || r.p.sourceType === 'official') return false;
-  } else if (filter === 'review') {
-    if (r.kind !== 'review') return false;
-  } else if (filter !== 'all') {
-    if (r.kind !== 'person' || cat !== filter) return false;
-  }
-  if (search) {
-    const hay = ((r.p ? r.p.name + ' ' + r.p.designation : '') +
-      ' ' + r.comp.name + ' ' + r.comp.industry).toLowerCase();
-    if (hay.indexOf(search.toLowerCase()) === -1) return false;
-  }
-  return true;
-}
-
 /**
  * COMPANY_NAME holds the company's name and nothing else. The shortcut to its
  * LinkedIn page stays clickable but carries no text, so the cell reads exactly
@@ -297,31 +286,40 @@ function blankCell(reason) {
 
 // Profile-backfill surfacing: when Bing stalls the per-person lookup, the
 // empty LINKEDIN_URL column needs a visible reason, not silence.
-function resolveTotals(results) {
-  let attempts = 0, resolved = 0, blocked = false;
-  for (const c of (results || [])) {
-    const rs = c && c.discovery && c.discovery.resolve;
-    if (!rs) continue;
-    attempts += Number(rs.attempts) || 0;
-    resolved += Number(rs.resolved) || 0;
-    if (rs.state === 'blocked') blocked = true;
-  }
-  return { attempts: attempts, resolved: resolved, blocked: blocked };
-}
-
 function resolveSummary(results) {
-  const t = resolveTotals(results);
-  if (!t.attempts && !t.resolved) return '';
-  let txt = ' · profile lookup: ' + t.resolved + '/' + t.attempts + ' found';
-  if (t.blocked) txt += ' — paused by a Bing check: solve it, then ⟳ Refresh all';
-  return txt;
+  return lookupSummaryText(results);
 }
 
 function resolveTitle(comp) {
-  const rs = comp && comp.discovery && comp.discovery.resolve;
-  if (!rs || (!rs.attempts && rs.state !== 'blocked')) return '';
-  return 'profile lookup: ' + (rs.resolved || 0) + '/' + (rs.attempts || 0) +
-    (rs.state === 'blocked' ? ' — blocked by a Bing check; Refresh all after solving it' : '');
+  return lookupTitleText(comp);
+}
+
+/**
+ * The "Find missing LinkedIn URLs" control. It is offered only while a press
+ * would look someone up, and the line under it states how many are missing,
+ * what a press does (cap, pacing) and what stopped the last one.
+ */
+function renderFindMissing() {
+  const button = $('btnFindMissing');
+  const note = $('findMissingNote');
+  if (!button || !note) return;
+  const view = findMissingView(job, settings.maxResolvePerCompany, activeSearchProvider(settings));
+  button.classList.toggle('hidden', !view.showButton);
+  button.disabled = view.running || !!view.finding;
+  const text = findMissingNote(view, job);
+  note.textContent = text;
+  note.classList.toggle('hidden', !text);
+}
+
+async function doFindMissing() {
+  const button = $('btnFindMissing');
+  if (button) button.disabled = true;
+  startPolling();                       // the grid follows the lookup as it goes
+  const res = await sendMsgRetry({ type: 'findMissing' });
+  await loadState();
+  renderProgress();
+  renderResults(true);
+  toast(findMissingOutcome(res), 6500);
 }
 
 function linkEl(href, txt) {
@@ -396,8 +394,12 @@ function renderResults(force) {
   const verifiedCount = rows.filter(r => r.kind === 'person' && r.p.urlVerified).length;
   $('resSummary').textContent =
     peopleCount + ' people · ' + verifiedCount + ' verified' + resolveSummary(job.results || []);
+  renderFindMissing();
+  // The designation list is built from everyone on screen; a role that nobody
+  // on screen names any more is let go here.
+  ui.role = fillRoleSelect($('resRole'), rows.map(r => r.p), ui.role);
 
-  const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search)).slice(0, 300);
+  const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search, ui.role)).slice(0, 300);
   const tbody = $('resBody');
   const frag = document.createDocumentFragment();
   for (const r of visible) {
@@ -440,17 +442,38 @@ function renderResults(force) {
     tr.appendChild(tdText(c.industry || '', 'ds'));
     tr.appendChild(tdText(websiteNameForExport(c.website), 'ds'));
 
-    // The cell shows the profile address itself, as the CSV writes it.
+    // The cell shows the profile address itself, as the CSV writes it. A blank
+    // one says why in its tooltip; it is never filled with a guess.
     const profileUrl = linkedinUrlForExport(p.url);
     const tdL = document.createElement('td');
     tdL.className = 'url';
-    if (profileUrl) tdL.appendChild(linkEl(profileUrl, profileUrl));
-    else tdL.title = 'No LinkedIn profile found for this person — left empty, never guessed';
+    if (profileUrl) {
+      const a = linkEl(profileUrl, profileUrl);
+      if (p.linkedinSource === 'official-page') a.title = 'Link published on the company page';
+      else if (p.linkedinSource === 'search') a.title = foundByLabel(p);
+      else a.title = 'LinkedIn profile';
+      tdL.appendChild(a);
+    } else {
+      tdL.title = blankProfileReason(p);
+    }
     tr.appendChild(tdL);
 
     frag.appendChild(tr);
   }
+  // An empty table is a stated outcome, not a blank one.
+  if (!frag.childNodes.length) frag.appendChild(noMatchRow(visible));
   tbody.replaceChildren(frag);
+}
+
+/** The one row shown when the filters leave nobody: what is on, and the way back. */
+function noMatchRow(visible) {
+  const tr = document.createElement('tr');
+  const td = document.createElement('td');
+  td.colSpan = CRM_EXPORT_HEADERS.length;
+  td.className = 'res-empty';
+  td.textContent = noMatchNote(ui.filter, ui.search, ui.role, visible.filter(r => r.kind === 'review').length);
+  tr.appendChild(td);
+  return tr;
 }
 
 // -------------------------------------------------------------- actions ----
@@ -580,14 +603,15 @@ function exportTargets() {
 }
 
 /**
- * When a filter chip or the search box is active, an export writes only the
- * the visible rows (grouped back by company). Otherwise export everything.
+ * When a filter chip, the designation list or the search box is active, an
+ * export writes only the rows in view (grouped back by company). Otherwise it
+ * exports everything.
  */
 function filteredExportComps() {
   const comps = exportTargets();
-  const filtering = (ui.filter !== 'all') || !!ui.search;
+  const filtering = (ui.filter !== 'all') || !!ui.search || !!ui.role;
   if (!filtering) return comps;
-  const rows = flattenRows().filter(r => rowMatches(r, ui.filter, ui.search));
+  const rows = flattenRows().filter(r => rowMatches(r, ui.filter, ui.search, ui.role));
   const map = new Map();
   for (const r of rows) {
     const c = map.get(r.comp.id);
@@ -680,7 +704,7 @@ async function gatherFacts() {
     guardError: (document.getElementById('ls-guard-banner') || {}).textContent || '',
     missingBindings: missingBindings(),
     job: job,
-    ui: { filter: ui.filter, search: ui.search },
+    ui: { filter: ui.filter, search: ui.search, role: roleLabel(ui.role) },
     comps: filteredExportComps(),
     allResults: (job && job.results) || [],
     settings: {
@@ -688,7 +712,9 @@ async function gatherFacts() {
       maxResolvePerCompany: settings.maxResolvePerCompany,
       provider: provider,
       hasKey: hasKey,
-      hunterKey: !!keys.hunter
+      hunterKey: !!keys.hunter,
+      searchProvider: settings.searchProvider || 'serper',
+      searchKey: !!activeSearchProvider(settings)
     },
     clipboardOk: clipboardOk,
     now: Date.now()
@@ -696,17 +722,24 @@ async function gatherFacts() {
 }
 
 function resetFilters() {
-  ui.filter = 'all';
+  setFilterChip('all');
   ui.search = '';
+  ui.role = '';
   const search = $('resSearch');
   if (search) search.value = '';
-  const row = $('filterRow');
-  if (row) {
-    for (const chip of row.querySelectorAll('.chip')) {
-      chip.classList.toggle('active', chip.dataset.f === 'all');
-    }
-  }
+  const role = $('resRole');
+  if (role) { role.value = ''; role.classList.remove('on'); }
   renderResults(true);
+}
+
+/** Lights the chip for `filter` and makes it the active one. */
+function setFilterChip(filter) {
+  ui.filter = filter;
+  const row = $('filterRow');
+  if (!row) return;
+  for (const chip of row.querySelectorAll('.chip')) {
+    chip.classList.toggle('active', chip.dataset.f === filter);
+  }
 }
 
 /**
@@ -727,7 +760,7 @@ async function enableResolve() {
   if (box) box.checked = true;
   settings.resolveProfiles = true;
   await sendMsgRetry({ type: 'setSettings', settings: settings });
-  toast('Profile lookup is on — Refresh all looks up the missing profiles');
+  toast('Profile lookup is on for new runs — for the results on screen, press Find missing LinkedIn URLs', 4500);
 }
 
 function openTroubleshootPanel() {
@@ -741,7 +774,9 @@ function openTroubleshootPanel() {
       'retry-failed': doRetryFailed,
       'refresh-all': doRefreshAll,
       'start-research': () => { closeTroubleshoot(); $('companyInput').focus(); },
-      'enable-resolve': enableResolve
+      'enable-resolve': enableResolve,
+      'open-settings': () => openSettings('search'),
+      'find-missing': doFindMissing
     }
   });
 }
@@ -844,6 +879,7 @@ function collectFormSettings() {
     customModel: $('setCustomModel').value.trim(),
     bingDelayMs: Number($('setDelay').value) || 2200,
     searchHost: $('setHost').value,
+    searchProvider: $('setSearchProvider').value,
     theme: $('setTheme').value,
     fillMissing: $('optFillMissing').checked
   };
@@ -925,7 +961,7 @@ async function clearKey(provider) {
   toast(label + ' key removed');
 }
 
-function openSettings() {
+function openSettings(focus) {
   $('setProvider').value = settings.provider || 'groq';
   settings.keyMeta = normalizeKeyMeta(settings.keyMeta);
   for (const p of KEY_PROVIDERS) {
@@ -944,9 +980,53 @@ function openSettings() {
   $('setDelay').value = settings.bingDelayMs || 2200;
   $('delayVal').textContent = (settings.bingDelayMs || 2200) + ' ms';
   $('setHost').value = settings.searchHost || 'www.bing.com';
+  $('setSearchProvider').value = settings.searchProvider || 'serper';
   $('setTheme').value = settings.theme || 'dark';
   $('customFields').classList.toggle('hidden', $('setProvider').value !== 'custom');
   $('settingsModal').classList.remove('hidden');
+  // Sent here by Troubleshoot: show the keys, and the profile search under them.
+  if (focus === 'search') {
+    $('keyVault').open = true;
+    const head = $('profileSearchHead');
+    if (head) setTimeout(() => head.scrollIntoView({ block: 'start', behavior: 'smooth' }), 60);
+  }
+}
+
+/**
+ * "Test profile search": one real query through the key of the provider
+ * chosen above it, so the answer says whether the lookup will work.
+ */
+async function testSearch() {
+  const el = $('searchTestResult');
+  const provider = $('setSearchProvider').value;
+  if (!SEARCH_PROVIDER_IDS.includes(provider)) {
+    el.textContent = 'Pick a profile search provider first';
+    el.className = 'test-result err';
+    return;
+  }
+  const input = $(keyInputId(provider));
+  if (input && input.value.trim() && input.value.trim() !== ((settings.keys || {})[provider] || '')) {
+    const saved = await persistKey(provider, { silent: true });
+    if (!saved) return;
+  }
+  el.textContent = 'Testing…';
+  el.className = 'test-result';
+  const res = await sendMsgRetry({ type: 'testSearch', provider });
+  // The result of this check is what the key's status pill shows.
+  const meta = normalizeKeyMeta(settings.keyMeta);
+  meta[provider].lastCheckedAt = localDateStr();
+  meta[provider].lastCheckOk = !!res.ok;
+  const stored = await sendMsgRetry({ type: 'setSettings', settings: { ...settings, keyMeta: meta } });
+  if (stored.ok) settings.keyMeta = meta;
+  renderKeyStatus(provider);
+  renderKeyWarnings();
+  if (res.ok) {
+    el.textContent = '✓ ' + res.message;
+    el.classList.add('ok');
+  } else {
+    el.textContent = '✗ ' + String(res.error || 'failed');
+    el.classList.add('err');
+  }
 }
 
 async function saveSettings() {
@@ -1038,10 +1118,20 @@ function wire() {
   on('filterRow', (ev) => {
     const chip = ev.target.closest('.chip');
     if (!chip) return;
-    const chips = $('filterRow').children;
-    for (const c of chips) c.classList.remove('active');
-    chip.classList.add('active');
-    ui.filter = chip.dataset.f;
+    // "Needs review" lists companies, and a designation lists people: the two
+    // cannot be in view at once, so choosing one lets the other go.
+    if (chip.dataset.f === 'review' && ui.role) {
+      ui.role = '';
+      $('resRole').value = '';
+      $('resRole').classList.remove('on');
+    }
+    setFilterChip(chip.dataset.f);
+    renderResults(true);
+  });
+  onChange('resRole', () => {
+    ui.role = $('resRole').value;
+    $('resRole').classList.toggle('on', !!ui.role);
+    if (ui.role && ui.filter === 'review') setFilterChip('all');
     renderResults(true);
   });
   onInput('resSearch', () => {
@@ -1053,6 +1143,7 @@ function wire() {
   on('btnTroubleshoot', openTroubleshootPanel);
   on('btnCopyCsv', doCopy);
   on('btnDlCsv', doDownload);
+  on('btnFindMissing', doFindMissing);
   on('btnOpenFull', () => chrome.tabs.create({ url: 'results.html' }));
   on('btnClearResults', doClearResults);
 
@@ -1060,6 +1151,7 @@ function wire() {
   on('btnCloseSettings', () => $('settingsModal').classList.add('hidden'));
   on('btnSaveSettings', saveSettings);
   on('btnTestKey', testKey);
+  on('btnTestSearch', testSearch);
   onChange('setProvider', () => {
     $('customFields').classList.toggle('hidden', $('setProvider').value !== 'custom');
   });
@@ -1124,7 +1216,9 @@ async function init() {
   renderResults(true);
   renderKeyWarnings();
   wire();
-  if (job && (job.running || job.paused)) startPolling();
+  // Opened from another page's Troubleshoot ("Open Settings"): start at the profile search.
+  if (location.hash === '#search') openSettings('search');
+  if (job && (job.running || job.paused || job.finding)) startPolling();
   checkSwHealth();
 }
 
