@@ -7,11 +7,16 @@
 Paste a list of companies. Get the decision-makers back as one clean CSV —
 names, roles, emails, LinkedIn profiles. Chrome and Edge, everything runs in your browser.
 
+[![Release](https://img.shields.io/github/v/release/siddhant-pardeshi/LeadScout?label=release&color=34D399)](https://github.com/siddhant-pardeshi/LeadScout/releases)
+[![CI](https://github.com/siddhant-pardeshi/LeadScout/actions/workflows/ci.yml/badge.svg?label=checks)](https://github.com/siddhant-pardeshi/LeadScout/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-34D399)](LICENSE)
 [![Chrome](https://img.shields.io/badge/Chrome-MV3-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/)
 [![Edge](https://img.shields.io/badge/Edge-supported-0078D7?logo=microsoftedge&logoColor=white)](https://www.microsoft.com/edge)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-34D399)](CONTRIBUTING.md)
 
-[Install](#install) · [The CSV](#the-output) · [Keys](#keys-all-optional) · [How it stays accurate](#accuracy-rules-enforced-in-code)
+**Install in two minutes** — [Load unpacked](#install) → pin → paste companies → **Download CSV**. No build, no dependencies, no account.
+
+[Install](#install) · [The CSV](#the-output) · [Missing LinkedIn URLs](#when-linkedin_url-is-blank) · [Keys](#keys-all-optional) · [How it stays accurate](#accuracy-rules-enforced-in-code) · [Changelog](#changelog) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -72,7 +77,7 @@ The table itself:
 ### How a missing LinkedIn URL is resolved
 
 1. **Direct** — the extractor already found a `/in/` or `/pub/` anchor next to that person. Shown as **Verified Direct**.
-2. **Search** — a paced Bing lookup for `site:linkedin.com/in/ "First Last" "Company"` (designation if company is blank). A result is accepted only when its own title or snippet contains every name token. Shown as **Auto-Resolved**.
+2. **Search** — a paced lookup for `site:linkedin.com/in/ "First Last" "Company"` (designation if company is blank), asked of your [saved search key](#when-linkedin_url-is-blank) and of Bing when there is none. A result is accepted only when its own title or snippet contains every name token. Shown as **Auto-Resolved**.
 3. **Fallback** — nothing credible found: the cell stays empty, a **Needs Review** / **Verify** badge links to a search you can check yourself, and you can paste the URL by hand.
 
 Lookups are serialized and spaced ~1.9 s apart. If Bing raises a captcha or consent screen the resolver stops and tells you, instead of hammering the page. No profile URL is ever constructed from a name.
@@ -97,9 +102,13 @@ To look those people up without running the research again, press **🔎 Find mi
 - One person at a time, about two seconds apart, at most **6 people per company per press**. A later press looks up people who have not been searched for yet before it repeats anyone, so a pass that Bing cut short never blocks the rest of the queue.
 - A result is used only when its own headline is that person's name and the headline or snippet names the company. A same-name profile that names no company is left out, and the empty cell's tooltip gives you the search to check it by hand.
 - The pass stops early and says so when Bing twice in a row answers with a page that has nothing to do with the names, a human check, or a consent screen. Nobody is marked "no profile" on a page like that, and the next press carries on.
-- Hover any empty cell for its reason: not looked up yet; searched and no profile of theirs at the company; a same-name profile without the company; no results from Bing; a page Bing could not answer properly; a human check that stopped the lookup.
+- Hover any empty cell for its reason: not looked up yet; searched and no profile of theirs at the company; a same-name profile without the company; no results from the search; a page the search could not answer properly; a human check that stopped the lookup.
 
-The same lookup can also run while research is in progress — switch on **Fill missing LinkedIn URLs during research** in Settings. It is off by default because it adds up to six searches per company, and that can use up Bing's patience before the research itself is done.
+**Why Bing alone is not enough.** When Bing limits automated searches from a network, it does not refuse. It answers a lookup for a person's name with results for some other question — under the title of the one that was asked — so there is nothing to read from the page and the column stays empty. No query shape gets around it: measured from one such network, Bing answered five different shapes of the same lookup with unrelated results, on its results page and on its RSS feed alike, in a headless and in a visible browser. LeadScout fills nothing from a page like that, and now says that this is what happened.
+
+**A search key makes the lookup reliable.** Save a free key from [serper.dev](https://serper.dev) — 2,500 queries, no card — under **Settings → 🔑 API keys** (a Brave Search API key works the same way). Each person is then looked up through that service instead. It is asked directly, so it answers the same way from any network, and it is held to the same strict rule: a result is used only when its headline is that person's name and it names the company. One query per person, two at most. Bing is read only when there is no key or the key is not accepted — the line under the button says which one a press will ask, and **🔎 Test profile search** in Settings checks the key with one real query.
+
+The same lookup can also run while research is in progress — switch on **Fill missing LinkedIn URLs during research** in Settings. It is off by default because it adds up to six searches per company, and on Bing alone that can use up its patience before the research itself is done.
 
 ## Troubleshoot
 
@@ -112,8 +121,9 @@ It checks the extension and the export itself, then tells you what is wrong and 
 - whether the export would contain rows right now — it builds the CSV and reads it back to confirm ten columns
 - how full each column is, and the real reason a column is sparse (for example: the LinkedIn lookup covers at most 6 people per company per run or press, or no Hunter.io key is saved, or Bing stopped the lookup with a human check)
 - whether a filter is narrowing what gets exported, and who was left out as a possibly-past role
+- whether the LinkedIn lookup depends on Bing alone — and, when Bing is limiting the network, that a free search key is the way out — and whether a saved search key is being accepted
 
-Where a fix is a single action, the finding has a button for it — reload the extension, show all rows again, resume research, retry failed companies, refresh the data, run **Find missing LinkedIn URLs**, switch the profile lookup on. **Copy report** puts the whole diagnosis on the clipboard, so you can paste it into an issue or a message.
+Where a fix is a single action, the finding has a button for it — reload the extension, show all rows again, resume research, retry failed companies, refresh the data, run **Find missing LinkedIn URLs**, open Settings at the search key. **Copy report** puts the whole diagnosis on the clipboard, so you can paste it into an issue or a message.
 
 When an export would produce no rows, LeadScout does not save an empty file. It opens Troubleshoot on the reason instead.
 
@@ -135,13 +145,18 @@ Works with zero keys — public Bing results only. To fill more fields:
 | Gemini | [aistudio.google.com](https://aistudio.google.com) | web-grounded recovery for thin companies |
 | OpenRouter | [openrouter.ai](https://openrouter.ai) | free Llama models |
 | Hunter.io | [hunter.io](https://hunter.io) | verified emails (~25 domain searches/mo free) |
+| Serper | [serper.dev](https://serper.dev) | the LinkedIn profile lookup — 2,500 free queries, no card |
+| Brave Search | [brave.com/search/api](https://brave.com/search/api) | the LinkedIn profile lookup — Brave's own index |
 | Custom | your endpoint | any OpenAI-compatible API |
 
-Settings → **API keys** saves each key into this browser only, with an optional expiry date so you remember to rotate it. There's a Test key button next to every field.
+Settings → **API keys** saves each key into this browser only, with an optional expiry date so you remember to rotate it. There's a Test key button next to every field. A search key travels in a request header, never in a URL.
+
+Settings → **LinkedIn profile search** chooses which one the lookup asks: Serper (the default), Brave Search, or **Bing only** so that a saved key is left alone.
 
 ## Accuracy rules (enforced in code)
 
 - A profile URL is kept only if it came from a real search result for that company — or from the company's own leadership page, with the source linked in the UI.
+- A search key is held to that same rule. It is a different route to the results, not a licence to guess: its answer is used only when a result's headline is the person's name and names the company, and an honest "nothing indexed" is kept as exactly that.
 - The AI can only propose people whose names already appear in that company's own results; roles are re-read from the evidence, not taken from the model.
 - If a company's own website lists its leadership, those rows are marked **Official** in the UI with the page linked.
 - Someone flagged as possibly no longer in that role is left out of the table and of the CSV. Troubleshoot says how many were left out.
@@ -156,6 +171,7 @@ Settings → **API keys** saves each key into this browser only, with an optiona
 
 | Version | What changed |
 |---|---|
+| **2.6.0** | **The LinkedIn lookup no longer depends on Bing's mood.** When Bing limits automated searches from a network it does not refuse — it answers a person's name with results for some other question, under the title of the one that was asked, so the column stayed empty and nothing said why. LeadScout now recognises that answer, says plainly that Bing is limiting the network, and never fills a cell from a page like that. New, optional **profile search key**: save a free Serper key (2,500 queries, no card — a Brave Search API key works the same way) and each person is looked up through that service instead, held to the same strict rule, one query per person and two at most. Bing is read only when there is no key or the key is not accepted, and the line under the button says which one a press will ask. **Test profile search** in Settings checks a key with one real query. Troubleshoot offers **Open Settings** at the key when the lookup depends on Bing alone, and the popup opens there. |
 | **2.5.7** | `LINKEDIN_URL` no longer stays empty when a profile was actually seen. Profiles at a `/pub/` address were dropped as they were found, an address with a sub-page (`/in/name/details/experience`) was kept on screen and blanked in the file, a leader named twice on a company page lost the link published beside them, and `/pub/` links in structured data were rewritten to `/in/`. One rule now decides what a person profile is — in discovery, the lookup, the table and the file. The lookup also finds a name with a middle initial and prefers the result whose own headline names the company. New **🔎 Find missing LinkedIn URLs** button under the table: it runs the per-person Bing lookup on finished results (6 people per company per press, about two seconds apart) instead of making you research everything again, and it stops with a reason when Bing answers with unrelated pages, a human check or a consent screen. A profile is still written only when a result names the person at the company. |
 | **2.5.6** | Two fixes for "13 companies, 12 empty". The shared Bing tab could end up on a dead frame after one company, so every later company reported *search results could not be read* — the reader now recreates the tab and retries, and the real error is recorded. The table is also **data only**: a company with no prospect contributes no row at all, no NO PROSPECT explanations. |
 | **2.5.5** | The crawler now follows the site's **own** links before guessing paths — it used to spend its whole page budget on `/leadership`, `/management`, … while the real `/about` page was never opened. Team grids built from plain elements (Framer/Webflow, no headings) are read too, and two accuracy nets run at the single point every candidate passes: a name containing role words is rejected, and a role that names another organisation ("Co-Founder of Chubbies and Loop", "Director of Whānau Advisory") never becomes an employee. Two Boxes went from 0 to 4 correct people with emails. |
@@ -177,7 +193,7 @@ Settings → **API keys** saves each key into this browser only, with an optiona
 ## Development
 
 ```bash
-node tools/test.mjs              # 149 checks: parsing, ranking, the CSV contract, the troubleshoot logic, and the background script run against fixed Bing/LinkedIn/company pages
+node tools/test.mjs              # 169 checks: parsing, ranking, the CSV contract, the troubleshoot logic, the search-key adapter, and the background script run against fixed Bing/LinkedIn/company pages
 node tools/diag_linkcheck.mjs    # standalone module-link check
 node tools/eval-evidence.mjs     # role classifier and evidence verifier on synthetic cases
 node tools/live-eval-evidence.mjs --offline   # the same on stored public excerpts, no network
@@ -196,7 +212,8 @@ sidepanel.html/.css/.js  wide workspace: capture, edit, resolve, export
 content.js           on-page extractor (profile / list / team / selection)
 results.html/.js     full-page results view
 lib/                 parse · records · rank · ai · hunter · extract · keys · platform · verify-lead
-                     diagnose (troubleshoot logic) · troubleshoot (its panel) · ui-guard
+                     search (the optional profile search key) · diagnose (troubleshoot logic)
+                     troubleshoot (its panel) · ui-guard
 assets/              animated SVG previews
 tools/               unit tests, real-browser test, icon generator
 ```

@@ -5,9 +5,10 @@
 // its cell values with the exporter, so the page cannot drift from the file.
 
 import { DEFAULT_SETTINGS, buildCSV, exportRowCount, splitProspectName, exportablePeople,
-  linkedinUrlForExport, websiteNameForExport, blankProfileReason,
+  linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
+import { activeSearchProvider } from './lib/search.js';
 import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
 
 import { installGuard, on, onInput, missingBindings } from './lib/ui-guard.js';
@@ -213,7 +214,7 @@ function renderFindMissing() {
   const button = $('btnFindMissing');
   const note = $('findMissingNote');
   if (!button || !note) return;
-  const view = findMissingView(job, pageSettings.maxResolvePerCompany);
+  const view = findMissingView(job, pageSettings.maxResolvePerCompany, activeSearchProvider(pageSettings));
   button.classList.toggle('hidden', !view.showButton);
   button.disabled = view.running || !!view.finding;
   const text = findMissingNote(view, job);
@@ -307,7 +308,7 @@ function render(force) {
     if (profileUrl) {
       const a = linkEl(profileUrl, profileUrl);
       if (p.linkedinSource === 'official-page') a.title = 'Link published on the company page';
-      else if (p.linkedinSource === 'search') a.title = 'Found by a profile search';
+      else if (p.linkedinSource === 'search') a.title = foundByLabel(p);
       else a.title = 'LinkedIn profile';
       tdL.appendChild(a);
     } else {
@@ -446,7 +447,9 @@ async function gatherFacts() {
       maxResolvePerCompany: saved.maxResolvePerCompany,
       provider: provider,
       hasKey: hasKey,
-      hunterKey: !!keys.hunter
+      hunterKey: !!keys.hunter,
+      searchProvider: saved.searchProvider || 'serper',
+      searchKey: !!activeSearchProvider(saved)
     },
     clipboardOk: clipboardOk,
     now: Date.now()
@@ -502,6 +505,12 @@ function openPopup() {
   chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') });
 }
 
+/** Settings live in the popup; "#search" makes it open at the profile search. */
+function openSearchSettings() {
+  closeTroubleshoot();
+  try { chrome.tabs.create({ url: chrome.runtime.getURL('popup.html#search') }); } catch (e) { openPopup(); }
+}
+
 function openTroubleshootPanel() {
   const queue = (job && job.queue) || [];
   openTroubleshoot({
@@ -515,6 +524,7 @@ function openTroubleshootPanel() {
       'refresh-all': () => requeue(queue.filter(q => q.status === 'done')),
       'start-research': () => { closeTroubleshoot(); openPopup(); },
       'enable-resolve': enableResolve,
+      'open-settings': openSearchSettings,
       'find-missing': doFindMissing
     }
   });

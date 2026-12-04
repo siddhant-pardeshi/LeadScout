@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "LeadScout — Bulk Decision-Maker Finder",
   "short_name": "LeadScout",
-  "version": "2.5.7",
+  "version": "2.6.0",
   "description": "Bulk research and on-page capture: evidence-backed decision-makers, current roles, honest emails, one 10-column CRM CSV.",
   "homepage_url": "https://github.com/siddhant-pardeshi/LeadScout",
   "permissions": [
@@ -22,7 +22,9 @@
     "https://api.groq.com/*",
     "https://generativelanguage.googleapis.com/*",
     "https://openrouter.ai/*",
-    "https://api.hunter.io/*"
+    "https://api.hunter.io/*",
+    "https://google.serper.dev/*",
+    "https://api.search.brave.com/*"
   ],
   "optional_host_permissions": [
     "http://*/*"

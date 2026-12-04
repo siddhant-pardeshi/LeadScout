@@ -11,7 +11,8 @@ import {
 } from './lib/records.js';
 import { readCsv } from './lib/diagnose.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
-import { openTroubleshoot } from './lib/troubleshoot.js';
+import { activeSearchProvider } from './lib/search.js';
+import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
 
 import { installGuard, on, onInput, missingBindings } from './lib/ui-guard.js';
 installGuard('sidepanel');
@@ -390,7 +391,9 @@ async function gatherFacts() {
       resolveProfiles: true,
       provider: provider,
       hasKey: provider === 'none' ? false : !!keys[provider],
-      hunterKey: !!keys.hunter
+      hunterKey: !!keys.hunter,
+      searchProvider: saved.searchProvider || 'serper',
+      searchKey: !!activeSearchProvider(saved)
     },
     clipboardOk: clipboardOk,
     now: Date.now()
@@ -408,7 +411,12 @@ function openTroubleshootPanel() {
       },
       // The workspace's counterpart of refreshing: look up missing profiles.
       'reset-filters': () => { state.search = ''; $('search').value = ''; render(); },
-      'refresh-all': () => resolveMissing()
+      'refresh-all': () => resolveMissing(),
+      // Settings live in the popup; "#search" makes it open at the profile search.
+      'open-settings': () => {
+        closeTroubleshoot();
+        try { chrome.tabs.create({ url: chrome.runtime.getURL('popup.html#search') }); } catch (e) { /* no tab API */ }
+      }
     }
   });
 }

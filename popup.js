@@ -1,9 +1,10 @@
 // LeadScout — popup controller (part 1: helpers, state, progress)
 
 import { DEFAULT_SETTINGS, parseInputs, buildCSV, exportRowCount, fmtEta, exportablePeople,
-  splitProspectName, linkedinUrlForExport, websiteNameForExport, blankProfileReason,
+  splitProspectName, linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { KEY_PROVIDERS, KEY_LABELS, normalizeKeyMeta, keyStatus, fmtDate, localDateStr, isDateStr } from './lib/keys.js';
+import { activeSearchProvider, SEARCH_PROVIDERS } from './lib/search.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
 import { extractLinkedInCompany } from './lib/extract.js';
 import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
@@ -15,6 +16,8 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const keyInputId = (p) => 'setKey' + cap(p);
 const keyExpId = (p) => 'setExp' + cap(p);
 const keyStatusId = (p) => 'keyStatus' + cap(p);
+// The search providers the profile lookup can use; "bing" is the no-key choice.
+const SEARCH_PROVIDER_IDS = Object.keys(SEARCH_PROVIDERS);
 
 let settings = { ...DEFAULT_SETTINGS, keys: { ...DEFAULT_SETTINGS.keys } };
 let job = null;
@@ -316,7 +319,7 @@ function renderFindMissing() {
   const button = $('btnFindMissing');
   const note = $('findMissingNote');
   if (!button || !note) return;
-  const view = findMissingView(job, settings.maxResolvePerCompany);
+  const view = findMissingView(job, settings.maxResolvePerCompany, activeSearchProvider(settings));
   button.classList.toggle('hidden', !view.showButton);
   button.disabled = view.running || !!view.finding;
   const text = findMissingNote(view, job);
@@ -460,7 +463,7 @@ function renderResults(force) {
     if (profileUrl) {
       const a = linkEl(profileUrl, profileUrl);
       if (p.linkedinSource === 'official-page') a.title = 'Link published on the company page';
-      else if (p.linkedinSource === 'search') a.title = 'Found by a profile search';
+      else if (p.linkedinSource === 'search') a.title = foundByLabel(p);
       else a.title = 'LinkedIn profile';
       tdL.appendChild(a);
     } else {
@@ -708,7 +711,9 @@ async function gatherFacts() {
       maxResolvePerCompany: settings.maxResolvePerCompany,
       provider: provider,
       hasKey: hasKey,
-      hunterKey: !!keys.hunter
+      hunterKey: !!keys.hunter,
+      searchProvider: settings.searchProvider || 'serper',
+      searchKey: !!activeSearchProvider(settings)
     },
     clipboardOk: clipboardOk,
     now: Date.now()
@@ -762,6 +767,7 @@ function openTroubleshootPanel() {
       'refresh-all': doRefreshAll,
       'start-research': () => { closeTroubleshoot(); $('companyInput').focus(); },
       'enable-resolve': enableResolve,
+      'open-settings': () => openSettings('search'),
       'find-missing': doFindMissing
     }
   });
@@ -865,6 +871,7 @@ function collectFormSettings() {
     customModel: $('setCustomModel').value.trim(),
     bingDelayMs: Number($('setDelay').value) || 2200,
     searchHost: $('setHost').value,
+    searchProvider: $('setSearchProvider').value,
     theme: $('setTheme').value,
     fillMissing: $('optFillMissing').checked
   };
@@ -946,7 +953,7 @@ async function clearKey(provider) {
   toast(label + ' key removed');
 }
 
-function openSettings() {
+function openSettings(focus) {
   $('setProvider').value = settings.provider || 'groq';
   settings.keyMeta = normalizeKeyMeta(settings.keyMeta);
   for (const p of KEY_PROVIDERS) {
@@ -965,9 +972,53 @@ function openSettings() {
   $('setDelay').value = settings.bingDelayMs || 2200;
   $('delayVal').textContent = (settings.bingDelayMs || 2200) + ' ms';
   $('setHost').value = settings.searchHost || 'www.bing.com';
+  $('setSearchProvider').value = settings.searchProvider || 'serper';
   $('setTheme').value = settings.theme || 'dark';
   $('customFields').classList.toggle('hidden', $('setProvider').value !== 'custom');
   $('settingsModal').classList.remove('hidden');
+  // Sent here by Troubleshoot: show the keys, and the profile search under them.
+  if (focus === 'search') {
+    $('keyVault').open = true;
+    const head = $('profileSearchHead');
+    if (head) setTimeout(() => head.scrollIntoView({ block: 'start', behavior: 'smooth' }), 60);
+  }
+}
+
+/**
+ * "Test profile search": one real query through the key of the provider
+ * chosen above it, so the answer says whether the lookup will work.
+ */
+async function testSearch() {
+  const el = $('searchTestResult');
+  const provider = $('setSearchProvider').value;
+  if (!SEARCH_PROVIDER_IDS.includes(provider)) {
+    el.textContent = 'Pick a profile search provider first';
+    el.className = 'test-result err';
+    return;
+  }
+  const input = $(keyInputId(provider));
+  if (input && input.value.trim() && input.value.trim() !== ((settings.keys || {})[provider] || '')) {
+    const saved = await persistKey(provider, { silent: true });
+    if (!saved) return;
+  }
+  el.textContent = 'Testing…';
+  el.className = 'test-result';
+  const res = await sendMsgRetry({ type: 'testSearch', provider });
+  // The result of this check is what the key's status pill shows.
+  const meta = normalizeKeyMeta(settings.keyMeta);
+  meta[provider].lastCheckedAt = localDateStr();
+  meta[provider].lastCheckOk = !!res.ok;
+  const stored = await sendMsgRetry({ type: 'setSettings', settings: { ...settings, keyMeta: meta } });
+  if (stored.ok) settings.keyMeta = meta;
+  renderKeyStatus(provider);
+  renderKeyWarnings();
+  if (res.ok) {
+    el.textContent = '✓ ' + res.message;
+    el.classList.add('ok');
+  } else {
+    el.textContent = '✗ ' + String(res.error || 'failed');
+    el.classList.add('err');
+  }
 }
 
 async function saveSettings() {
@@ -1082,6 +1133,7 @@ function wire() {
   on('btnCloseSettings', () => $('settingsModal').classList.add('hidden'));
   on('btnSaveSettings', saveSettings);
   on('btnTestKey', testKey);
+  on('btnTestSearch', testSearch);
   onChange('setProvider', () => {
     $('customFields').classList.toggle('hidden', $('setProvider').value !== 'custom');
   });
@@ -1146,6 +1198,8 @@ async function init() {
   renderResults(true);
   renderKeyWarnings();
   wire();
+  // Opened from another page's Troubleshoot ("Open Settings"): start at the profile search.
+  if (location.hash === '#search') openSettings('search');
   if (job && (job.running || job.paused || job.finding)) startPolling();
   checkSwHealth();
 }
