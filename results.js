@@ -4,18 +4,22 @@
 // with each cell reading the way the file does. It shares its row order and
 // its cell values with the exporter, so the page cannot drift from the file.
 
-import { DEFAULT_SETTINGS, buildCSV, exportRowCount, splitProspectName, exportablePeople,
-  linkedinUrlForExport, websiteNameForExport } from './lib/parse.js';
+import { DEFAULT_SETTINGS, buildCSV, exportRowCount, splitProspectName, exportablePeople, CRM_EXPORT_HEADERS,
+  linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
+  findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
+import { activeSearchProvider } from './lib/search.js';
+import { rowMatches, roleLabel, noMatchNote } from './lib/designations.js';
+import { fillRoleSelect } from './lib/role-select.js';
 import { openTroubleshoot, closeTroubleshoot } from './lib/troubleshoot.js';
 
-import { installGuard, on, onInput, missingBindings } from './lib/ui-guard.js';
+import { installGuard, on, onInput, onChange, missingBindings } from './lib/ui-guard.js';
 installGuard('results');
 const $ = (id) => document.getElementById(id);
 let pageSettings = { fillMissing: false };
 
 let job = null;
-const ui = { filter: 'all', search: '', pollTimer: null };
+const ui = { filter: 'all', search: '', role: '', pollTimer: null };
 
 function toast(msg, ms = 1800) {
   const t = $('toast');
@@ -100,24 +104,6 @@ function flattenRows() {
   return rows;
 }
 
-function rowMatches(r, filter, search) {
-  const cat = r.p ? r.p.cat : 'review';
-  if (filter === 'unverified') {
-    if (r.kind !== 'person') return false;
-    if (r.p.urlVerified || r.p.sourceType === 'official') return false;
-  } else if (filter === 'review') {
-    if (r.kind !== 'review') return false;
-  } else if (filter !== 'all') {
-    if (r.kind !== 'person' || cat !== filter) return false;
-  }
-  if (search) {
-    const hay = ((r.p ? r.p.name + ' ' + r.p.designation : '') +
-      ' ' + r.comp.name + ' ' + r.comp.industry).toLowerCase();
-    if (hay.indexOf(search.toLowerCase()) === -1) return false;
-  }
-  return true;
-}
-
 function tdText(text, cls) {
   const td = document.createElement('td');
   if (cls) td.className = cls;
@@ -195,40 +181,40 @@ function reviewDisplay(comp, pastOnly) {
 
 // Profile-backfill surfacing: the resolver runs per company; without this the
 // "no LinkedIn URL" outcome is a silent mystery when Bing stalls it.
-function resolveTotals(results) {
-  let attempts = 0, resolved = 0, blocked = false;
-  for (const c of (results || [])) {
-    const rs = c && c.discovery && c.discovery.resolve;
-    if (!rs) continue;
-    attempts += Number(rs.attempts) || 0;
-    resolved += Number(rs.resolved) || 0;
-    if (rs.state === 'blocked') blocked = true;
-  }
-  return { attempts: attempts, resolved: resolved, blocked: blocked };
-}
-
 function resolveSummary(results) {
-  const t = resolveTotals(results);
-  if (!t.attempts && !t.resolved) return '';
-  let txt = ' · profile lookup: ' + t.resolved + '/' + t.attempts + ' found';
-  if (t.blocked) txt += ' — paused by a Bing check: solve it, then ⟳ Refresh all';
-  return txt;
+  return lookupSummaryText(results);
 }
 
 function resolveTitle(comp) {
-  const rs = comp && comp.discovery && comp.discovery.resolve;
-  if (!rs || (!rs.attempts && rs.state !== 'blocked')) return '';
-  return 'profile lookup: ' + (rs.resolved || 0) + '/' + (rs.attempts || 0) +
-    (rs.state === 'blocked' ? ' — blocked by a Bing check; Refresh all after solving it' : '');
+  return lookupTitleText(comp);
 }
 
-/** Why a person has no profile address, when the lookup recorded a reason. */
-function blankProfileReason(person) {
-  const state = person.resolveState;
-  if (state === 'consent' || state === 'captcha') return 'Bing asked for a human check — complete it, then Refresh all';
-  if (state === 'no_match') return 'Searched, but no LinkedIn profile naming this person was found';
-  if (state === 'no_name') return 'Name is too incomplete to search for';
-  return 'No LinkedIn profile found for this person — left empty, never guessed';
+/**
+ * The "Find missing LinkedIn URLs" control. It is offered only while a press
+ * would look someone up, and the line under it states how many are missing,
+ * what a press does (cap, pacing) and what stopped the last one.
+ */
+function renderFindMissing() {
+  const button = $('btnFindMissing');
+  const note = $('findMissingNote');
+  if (!button || !note) return;
+  const view = findMissingView(job, pageSettings.maxResolvePerCompany, activeSearchProvider(pageSettings));
+  button.classList.toggle('hidden', !view.showButton);
+  button.disabled = view.running || !!view.finding;
+  const text = findMissingNote(view, job);
+  note.textContent = text;
+  note.classList.toggle('hidden', !text);
+}
+
+async function doFindMissing() {
+  const button = $('btnFindMissing');
+  if (button) button.disabled = true;
+  startPolling();                       // the grid follows the lookup as it goes
+  const res = await sendMsgRetry({ type: 'findMissing' });
+  const st = await chrome.storage.local.get(['job']);
+  job = st.job || job;
+  render(true);
+  toast(findMissingOutcome(res), 6500);
 }
 
 // Rebuild the table only when the data actually changed (the poll runs often).
@@ -256,8 +242,12 @@ function render(force) {
   $('resSummary').textContent =
     peopleCount + ' people · ' + verifiedCount + ' verified · ' +
     compCount + ' companies' + status;
+  renderFindMissing();
+  // The designation list is built from everyone on screen; a role that nobody
+  // on screen names any more is let go here.
+  ui.role = fillRoleSelect($('resRole'), rows.map(r => r.p), ui.role);
 
-  const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search));
+  const visible = rows.filter(r => rowMatches(r, ui.filter, ui.search, ui.role));
   const capped = visible.slice(0, 2000);
   const frag = document.createDocumentFragment();
 
@@ -305,7 +295,7 @@ function render(force) {
     if (profileUrl) {
       const a = linkEl(profileUrl, profileUrl);
       if (p.linkedinSource === 'official-page') a.title = 'Link published on the company page';
-      else if (p.linkedinSource === 'search') a.title = 'Found by a profile search';
+      else if (p.linkedinSource === 'search') a.title = foundByLabel(p);
       else a.title = 'LinkedIn profile';
       tdL.appendChild(a);
     } else {
@@ -316,6 +306,16 @@ function render(force) {
     frag.appendChild(tr);
   }
 
+  // An empty table is a stated outcome, not a blank one.
+  if (!frag.childNodes.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = CRM_EXPORT_HEADERS.length;
+    td.className = 'res-empty';
+    td.textContent = noMatchNote(ui.filter, ui.search, ui.role, visible.filter(r => r.kind === 'review').length);
+    tr.appendChild(td);
+    frag.appendChild(tr);
+  }
   $('resBody').replaceChildren(frag);
   $('truncateNote').textContent = visible.length > capped.length
     ? ('Showing ' + capped.length + ' of ' + visible.length + ' rows — refine filters or export for the full set.')
@@ -329,8 +329,8 @@ function startPolling() {
     job = st.job || job;
     render(false);
     // Keep live while running OR paused — a resume elsewhere must not leave
-    // this page dead.
-    if (!job || (!job.running && !job.paused)) stopPolling();
+    // this page dead — and while a profile lookup is in flight.
+    if (!job || (!job.running && !job.paused && !job.finding)) stopPolling();
   }, 1500);
 }
 
@@ -345,14 +345,15 @@ function exportTargets() {
 }
 
 /**
- * When a filter chip or the search box is active, an export writes only the
- * rows in view (grouped back by company). Otherwise it writes everything.
+ * When a filter chip, the designation list or the search box is active, an
+ * export writes only the rows in view (grouped back by company). Otherwise it
+ * writes everything.
  */
 function filteredExportComps() {
   const comps = exportTargets();
-  const filtering = (ui.filter !== 'all') || !!ui.search;
+  const filtering = (ui.filter !== 'all') || !!ui.search || !!ui.role;
   if (!filtering) return comps;
-  const rows = flattenRows().filter(r => r.comp.status === 'done' && rowMatches(r, ui.filter, ui.search));
+  const rows = flattenRows().filter(r => r.comp.status === 'done' && rowMatches(r, ui.filter, ui.search, ui.role));
   const map = new Map();
   for (const r of rows) {
     const existing = map.get(r.comp.id);
@@ -436,7 +437,7 @@ async function gatherFacts() {
     guardError: (document.getElementById('ls-guard-banner') || {}).textContent || '',
     missingBindings: missingBindings(),
     job: job,
-    ui: { filter: ui.filter, search: ui.search },
+    ui: { filter: ui.filter, search: ui.search, role: roleLabel(ui.role) },
     comps: filteredExportComps(),
     allResults: (job && job.results) || [],
     settings: {
@@ -444,7 +445,9 @@ async function gatherFacts() {
       maxResolvePerCompany: saved.maxResolvePerCompany,
       provider: provider,
       hasKey: hasKey,
-      hunterKey: !!keys.hunter
+      hunterKey: !!keys.hunter,
+      searchProvider: saved.searchProvider || 'serper',
+      searchKey: !!activeSearchProvider(saved)
     },
     clipboardOk: clipboardOk,
     now: Date.now()
@@ -452,17 +455,24 @@ async function gatherFacts() {
 }
 
 function resetFilters() {
-  ui.filter = 'all';
+  setFilterChip('all');
   ui.search = '';
+  ui.role = '';
   const search = $('resSearch');
   if (search) search.value = '';
-  const row = $('filterRow');
-  if (row) {
-    for (const chip of row.querySelectorAll('.chip')) {
-      chip.classList.toggle('active', chip.dataset.f === 'all');
-    }
-  }
+  const role = $('resRole');
+  if (role) { role.value = ''; role.classList.remove('on'); }
   render(true);
+}
+
+/** Lights the chip for `filter` and makes it the active one. */
+function setFilterChip(filter) {
+  ui.filter = filter;
+  const row = $('filterRow');
+  if (!row) return;
+  for (const chip of row.querySelectorAll('.chip')) {
+    chip.classList.toggle('active', chip.dataset.f === filter);
+  }
 }
 
 /**
@@ -493,11 +503,17 @@ async function enableResolve() {
   const st = await chrome.storage.local.get(['settings']);
   const saved = { ...(st.settings || {}), resolveProfiles: true };
   await sendMsgRetry({ type: 'setSettings', settings: saved });
-  toast('Profile lookup is on — Refresh all looks up the missing profiles');
+  toast('Profile lookup is on for new runs — for the results on screen, press Find missing LinkedIn URLs', 4500);
 }
 
 function openPopup() {
   chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') });
+}
+
+/** Settings live in the popup; "#search" makes it open at the profile search. */
+function openSearchSettings() {
+  closeTroubleshoot();
+  try { chrome.tabs.create({ url: chrome.runtime.getURL('popup.html#search') }); } catch (e) { openPopup(); }
 }
 
 function openTroubleshootPanel() {
@@ -512,7 +528,9 @@ function openTroubleshootPanel() {
       'retry-failed': () => requeue(queue.filter(q => q.status === 'failed')),
       'refresh-all': () => requeue(queue.filter(q => q.status === 'done')),
       'start-research': () => { closeTroubleshoot(); openPopup(); },
-      'enable-resolve': enableResolve
+      'enable-resolve': enableResolve,
+      'open-settings': openSearchSettings,
+      'find-missing': doFindMissing
     }
   });
 }
@@ -523,10 +541,20 @@ function wire() {
   on('filterRow', (ev) => {
     const chip = ev.target.closest('.chip');
     if (!chip) return;
-    const chips = $('filterRow').children;
-    for (const c of chips) c.classList.remove('active');
-    chip.classList.add('active');
-    ui.filter = chip.dataset.f;
+    // "Needs review" lists companies, and a designation lists people: the two
+    // cannot be in view at once, so choosing one lets the other go.
+    if (chip.dataset.f === 'review' && ui.role) {
+      ui.role = '';
+      $('resRole').value = '';
+      $('resRole').classList.remove('on');
+    }
+    setFilterChip(chip.dataset.f);
+    render(true);
+  });
+  onChange('resRole', () => {
+    ui.role = $('resRole').value;
+    $('resRole').classList.toggle('on', !!ui.role);
+    if (ui.role && ui.filter === 'review') setFilterChip('all');
     render(true);
   });
   onInput('resSearch', () => {
@@ -536,14 +564,16 @@ function wire() {
   on('btnTroubleshoot', openTroubleshootPanel);
   on('btnCopyCsv', doCopy);
   on('btnDlCsv', doDownload);
+  on('btnFindMissing', doFindMissing);
 }
 
 async function init() {
-  const st = await chrome.storage.local.get(['job']);
+  const st = await chrome.storage.local.get(['job', 'settings']);
   job = st.job || null;
+  pageSettings = { ...(st.settings || {}) };
   render();
   wire();
-  if (job && (job.running || job.paused)) startPolling();
+  if (job && (job.running || job.paused || job.finding)) startPolling();
 }
 
 document.addEventListener('DOMContentLoaded', init);

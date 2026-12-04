@@ -230,6 +230,25 @@ select:focus, .text-input:focus { border-color: var(--accent); }
 
 /* ------------------------------- filters ------------------------------- */
 .filter-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+/* The designation list beside the search box. A chosen role is lit like an
+   active chip, so both filters read as "on" the same way. */
+.filter-tools { display: flex; gap: 6px; margin-bottom: 8px; }
+.filter-tools .role-select {
+  flex: 0 0 186px; width: 186px; min-width: 0;
+  text-overflow: ellipsis; cursor: pointer;
+}
+.filter-tools .text-input { flex: 1 1 auto; width: auto; min-width: 0; }
+/* The full results page has the room for the longer entries. */
+.results-main .filter-tools .role-select { flex-basis: 240px; width: 240px; }
+.results-main .filter-tools .text-input { max-width: 420px; }
+.role-select.on {
+  background: var(--grad);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(124, 58, 237, 0.35);
+}
+[data-theme="light"] .role-select.on option { background: #FFFFFF; color: #171A2B; }
 .chip {
   background: var(--chip); border: 1px solid var(--card-border);
   color: var(--text-dim); font-size: 11px; font-weight: 600;
@@ -259,6 +278,8 @@ select:focus, .text-input:focus { border-color: var(--accent); }
 .res-table td a:hover { text-decoration: underline; }
 .res-table .nm { font-weight: 600; }
 .res-table .ds { color: var(--text-dim); }
+/* The one row shown when the filters leave nobody. */
+.res-table .res-empty { text-align: center; padding: 22px 12px; color: var(--text-dim); font-size: 12px; line-height: 1.5; }
 .res-table .co { font-weight: 600; font-size: 11px; }
 
 .pill {

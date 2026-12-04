@@ -1,116 +1,147 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="LeadScout — paste companies, get decision-makers as CSV" width="100%">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/siddhant-pardeshi/LeadScout/main/assets/hero-static.svg">
+  <img src="assets/hero.svg" width="100%" alt="LeadScout at work: three companies are typed into a list, researched through search, company pages and a profile lookup, and listed as people in a table. One LinkedIn cell stays empty because none was found. A designation filter then leaves the two CTOs, and the CSV follows.">
+</picture>
 
-# LeadScout
+# Paste a list of companies. Get their decision-makers back as one clean CSV.
 
-Paste a list of companies. Get the decision-makers back as one clean CSV —
-names, roles, emails, LinkedIn profiles. Chrome and Edge, everything runs in your browser.
+Names, roles, emails, company facts and LinkedIn profiles — ten columns, nothing invented.
+For the people who can say yes to AI, software, automation or digital-transformation work.
+It runs in Chrome and Edge. No build, no dependencies, no account. **Install in two minutes.**
 
-[![License](https://img.shields.io/badge/license-MIT-34D399)](LICENSE)
-[![Chrome](https://img.shields.io/badge/Chrome-MV3-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/)
-[![Edge](https://img.shields.io/badge/Edge-supported-0078D7?logo=microsoftedge&logoColor=white)](https://www.microsoft.com/edge)
+[![Release](https://img.shields.io/github/v/release/siddhant-pardeshi/LeadScout?label=release&color=34D399)](https://github.com/siddhant-pardeshi/LeadScout/releases) [![License](https://img.shields.io/badge/license-MIT-34D399)](LICENSE) [![Chrome](https://img.shields.io/badge/Chrome-MV3-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/) [![Edge](https://img.shields.io/badge/Edge-supported-0078D7?logo=microsoftedge&logoColor=white)](https://www.microsoft.com/edge) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-34D399)](CONTRIBUTING.md)
 
-[Install](#install) · [The CSV](#the-output) · [Keys](#keys-all-optional) · [How it stays accurate](#accuracy-rules-enforced-in-code)
+[Install](#install) · [The CSV](#what-you-get) · [Designation filter](#filter-by-designation) · [Missing LinkedIn URLs](#when-linkedin_url-is-blank) · [Keys](#keys-all-optional) · [How it stays honest](#how-it-stays-honest) · [Troubleshoot](#troubleshoot) · [Changelog](#changelog)
+
+<sub>Demo data: the companies, people and addresses above are fictional. Five of the ten columns are shown.</sub>
 
 </div>
 
-<div align="center">
-<img src="assets/divider.svg" width="100%">
-</div>
+## At a glance
 
-<div align="center">
-<img src="assets/pipeline.svg" alt="Your list → Bing → company pages → optional AI → CSV" width="100%">
-</div>
+| | |
+|:--|:--|
+| **You&nbsp;give** | A list of companies — LinkedIn URLs, plain names, or mixed lines. 50–100 at a time is normal. Duplicates are removed. |
+| **You&nbsp;get** | One CSV with exactly ten columns: who they are, what they do, how to reach them. Nothing else comes out. |
+| **Cells** | Filled only when a source published that fact. Blank means *not found* — never guessed. |
+| **It&nbsp;runs** | In your browser (Chrome or Edge, Manifest V3). No server, no analytics, no account. |
+| **Keys** | None needed. Free, optional keys fill more: Hunter.io, Groq, Gemini, OpenRouter, Serper, Brave Search. |
+| **Tests** | 183 logic checks and 122 checks in a real browser — one command runs each. |
 
-## What it does
+> [!NOTE]
+> **New in 2.7.0** — filter the table by designation (CTO, CEO, founder, any C-level…) and the CSV follows.
+> **New in 2.6.0** — an optional free search key makes the LinkedIn lookup work where Bing limits automated searches.
 
-You have companies. You need the people who can say yes to AI, software, automation or digital-transformation work.
-
-- Paste 50–100 companies — LinkedIn URLs, plain names, or mixed lines. Duplicates removed.
-- Each company is researched on its own: its own Bing searches, its LinkedIn about-page, an optional AI pass. Company A's CEO can never end up under Company B.
-- You download one CSV with exactly ten columns. Nothing else comes out.
-
-## The output
+## What you get
 
 ```csv
 PROSPECT_FIRST_NAME,PROSPECT_LAST_NAME,DESIGNATION,EMAIL_ID,COMPANY_NAME,COMPANY_SIZE,COUNTRY,INDUSTRY_TYPE,WEBSITE_NAME,LINKEDIN_URL
 ```
 
-- Names are split into first and last for you.
-- `EMAIL_ID` is filled when it can be sourced — verified through Hunter.io, or a pattern estimate marked `estimated — unverified`. Otherwise it stays blank.
-- `WEBSITE_NAME` is the company's real domain, only when a source-backed site was found.
-- `LINKEDIN_URL` only ever contains a real person profile (`/in/`, `/pub/`) that showed up in search. Never guessed. Never a company page. Tracking params stripped.
-- "Former CEO at Acme" never comes back as a current role. People flagged as possibly-past are left out of the table and of the file.
-- Blank means blank. No filler rows.
+What each column holds:
 
-<div align="center">
-<img src="assets/columns.svg" alt="The ten CSV columns" width="100%">
-</div>
+- **`PROSPECT_FIRST_NAME`** **`PROSPECT_LAST_NAME`** — the person's name, split into first and last for your CRM.
+- **`DESIGNATION`** — the title as the source published it. "Former CEO at Acme" never comes back as a current role: someone flagged as possibly past is left out of the table and of the file.
+- **`EMAIL_ID`** — an address verified through Hunter.io, or a pattern estimate: hover the cell on screen and its status reads `estimated — unverified`. Otherwise it stays blank.
+- **`COMPANY_NAME`** — the company's name and nothing else.
+- **`COMPANY_SIZE`**, **`INDUSTRY_TYPE`**, **`COUNTRY`** — what LinkedIn or the company's own pages state. The country also comes from search snippets when the same one appears in at least two results that name the company.
+- **`WEBSITE_NAME`** — the company's real domain, only when a source-backed site was found.
+- **`LINKEDIN_URL`** — only ever a real person profile (`/in/`, `/pub/`) that LeadScout saw for that person: in a search result that names them at the company, or as the link published beside their name on the company's own site. Never guessed. Never a company page. Tracking parameters removed.
 
-## Workspace (side panel)
+**Download CSV** writes a file with exactly the ten columns, in this order; it opens straight in Excel, and names like José García read correctly. **Copy CSV** puts the same text on the clipboard, ready to paste into Excel or a CRM importer. There is no other format and no optional extra columns. **The table on screen is the file**: each cell shows the value the CSV holds, and an empty cell on screen is an empty cell in the file. Blank means blank — no filler rows. A value that contains a comma, a quote or a line break is quoted, so `Managing Director & CEO, Godrej Consumer Products` stays in **DESIGNATION** and never shifts the row.
 
-Research a list of companies, or work the page you are already on. Both end in the same ten columns.
+The extension itself, with the same demo data:
 
-Press the **▤** button in the popup header, or right-click any page and choose **Extract prospect to LeadScout**. The workspace opens as a Chrome/Edge side panel, so it stays visible while you browse.
+| | |
+|:--|:--|
+| <img src="assets/screens/popup.jpg" width="390" alt="The LeadScout popup: three companies typed into the list, the scan options, and the Start research button"> | <img src="assets/screens/popup-results.jpg" width="390" alt="The results in the popup: category chips, the designation list, a search box and a table of people"> |
+| The popup: paste companies, choose the depth, start. | The results in the popup: category chips, the designation list, the search. |
 
-| Action | What it reads |
-|---|---|
-| **⌖ Extract current page** | A LinkedIn profile (`/in/`), a LinkedIn people-search or list page, or a company team/about page — including JSON-LD `Person`/`Organization`, team cards, `mailto:` links and `linkedin.com/in/` anchors |
-| **Right-click → Extract prospect** | Your text selection ("Asha Shah — CTO at Acme Corp", or name / role / company on separate lines), plus the page it came from |
-| **＋ Row** | An empty row you type into |
-| **↯ Resolve missing** | Fills only blank `LINKEDIN_URL` cells, one paced lookup at a time |
+<img src="assets/screens/results.jpg" width="100%" alt="The full results page: six people from three companies in a ten-column table, with company facts and LinkedIn profile addresses">
 
-The table itself:
+The full results page: all ten columns, exactly as the CSV writes them.
 
-- Sticky header with the exact ten columns, every cell editable in place.
-- A **link icon** on `WEBSITE_NAME` and `LINKEDIN_URL`; both open in a new tab.
-- Dedupe by profile URL first, then email + name. Re-extracting the same page fills blanks instead of adding duplicates.
-- Rows persist in `chrome.storage.local`, so a browser restart does not lose your table.
-- **⤓ CSV** downloads the ten-column CSV with a UTF-8 BOM, the same file the popup gives you.
+## How it works
 
-### How a missing LinkedIn URL is resolved
+Each company is researched on its own — its own searches, its LinkedIn page, its own website — so Company A's CEO can never end up under Company B.
 
-1. **Direct** — the extractor already found a `/in/` or `/pub/` anchor next to that person. Shown as **Verified Direct**.
-2. **Search** — a paced Bing lookup for `site:linkedin.com/in/ "First Last" "Company"` (designation if company is blank). A result is accepted only when its own title or snippet contains every name token. Shown as **Auto-Resolved**.
-3. **Fallback** — nothing credible found: the cell stays empty, a **Needs Review** / **Verify** badge links to a search you can check yourself, and you can paste the URL by hand.
-
-Lookups are serialized and spaced ~1.9 s apart. If Bing raises a captcha or consent screen the resolver stops and tells you, instead of hammering the page. No profile URL is ever constructed from a name.
-
-## One export, one table
-
-| Button | What you get |
-|---|---|
-| **⬇ Download CSV** | A file with exactly the ten columns, in this order. It opens straight in Excel; names like José García read correctly. |
-| **📋 Copy CSV** | The same text on the clipboard, ready to paste into Excel or a CRM importer. |
-
-There is no other format and no optional extra columns. The table on screen is the file: each cell shows the value the CSV holds, and an empty cell on screen is an empty cell in the file.
-
-A value that contains a comma, a quote or a line break is quoted, so `Managing Director & CEO, Godrej Consumer Products` stays in **DESIGNATION** and never shifts the row.
-
-## Troubleshoot
-
-If a column looks empty, a button does nothing, or a download does not arrive: press **🩺 Troubleshoot**. It is in the popup's top bar, under the results, on the full results page and in the workspace.
-
-It checks the extension and the export itself, then tells you what is wrong and why:
-
-- whether the background part of the extension is running, and whether it is the same version as the page
-- whether every button on the page is connected
-- whether the export would contain rows right now — it builds the CSV and reads it back to confirm ten columns
-- how full each column is, and the real reason a column is sparse (for example: the LinkedIn lookup covers at most 6 people per company per run, or no Hunter.io key is saved, or Bing stopped the lookup with a human check)
-- whether a filter is narrowing what gets exported, and who was left out as a possibly-past role
-
-Where a fix is a single action, the finding has a button for it — reload the extension, show all rows again, resume research, retry failed companies, refresh the data, switch the profile lookup on. **Copy report** puts the whole diagnosis on the clipboard, so you can paste it into an issue or a message.
-
-When an export would produce no rows, LeadScout does not save an empty file. It opens Troubleshoot on the reason instead.
+1. **Search.** Bing results for the company, read at a human pace.
+2. **Company pages.** Its LinkedIn page and its own site: about, leadership and team pages, for people, for facts, and for the profile links published beside their names.
+3. **Profile lookup** *(optional)*. Each person without a profile is searched for by name, through a saved search key or through Bing. A result counts only when it names that person *at the company*.
+4. **AI pass** *(optional)*. A free model structures thin results. It can only propose names that already appear in that company's own results.
+5. **One CSV.** Exactly ten columns.
 
 ## Install
 
-1. `chrome://extensions` → **Developer mode** → **Load unpacked** → this folder. (Edge: same folder via `edge://extensions`.)
-2. Pin LeadScout. Stay logged into LinkedIn in that browser.
-3. Paste companies → **Start research** (or Ctrl+Enter) → **Download CSV**. For page-by-page work, open the **▤** workspace and press **Extract current page**.
+1. `chrome://extensions` → **Developer mode** → **Load unpacked** → this folder. (Edge: the same folder via `edge://extensions`.)
+2. Pin LeadScout. Stay signed in to LinkedIn in that browser.
+3. Paste companies → **Start research** (or Ctrl+Enter) → **Download CSV**. For page-by-page work, open the workspace and press **Extract current page**.
 
-Quick mode ≈10 s per company, Standard ≈15–25 s, Deep ≈25–40 s. The queue runs in the background — close the popup and keep working. Pause / Resume / Stop / Retry / Refresh-all are all there, and if Bing asks for a human check, the queue pauses itself and resumes when you're done.
+Quick mode takes about 10 s per company, Standard 15–25 s and Deep 25–40 s. The queue runs in the background — close the popup and keep working. Pause, Resume, Stop, Retry and Refresh-all are all there, and if Bing asks for a human check the queue pauses itself and resumes when you are done.
+
+## Filter by designation
+
+The list beside the search box narrows the table to one job — **CTO**, **CEO**, **Founder**, **Vice President**, **Managing Director**, any C-level — so you can verify one group at a time. It is on the popup, the full results page and the workspace, and it is built from the people on screen: it offers only the roles somebody there holds, with how many hold each.
+
+<img src="assets/screens/results-cto.jpg" width="100%" alt="The results page with CTO chosen in the designation list: only the two CTOs are left in the table">
+
+- **The table and the CSV agree.** With a designation chosen, **Download CSV** and **Copy CSV** write exactly the people in view. Troubleshoot says so, and its **Show everything again** clears the designation with the rest.
+- **A title can name several roles.** "Founder & CEO" is under *Any C-level*, *CEO* and *Founder*; "SVP, CTO" is under *Vice President* and *CTO*.
+- **The title is read as written.** A deputy, assistant or associate is not at the top of the role — "Deputy CTO" and "Assistant Vice President" are under *Other titles* — and neither is an aide: "Executive Assistant to the CEO" is not a CEO. "Chief Engineer", "Chief of Staff" and "Chief General Manager" lead a craft or a function, not the company. "Former CEO" is not a CEO.
+- **Search understands the role too.** Typing `CTO` or `vice president` finds "Chief Technology Officer" and "VP of Engineering", however the title is spelled.
+- **A role is a reading of the title a source published**, not a claim about the person. The designation itself is always in **DESIGNATION** — read it before you reach out.
+
+A filter that leaves nobody says so: the table names the filters that are on and how to widen them, instead of going blank. On **Needs review** it says how many companies need a review, since those are companies rather than people.
+
+## Workspace (side panel)
+
+Research a list of companies, or work the page you are already on. Both end in the same ten columns. Open the workspace with the button in the popup's header, or right-click any page and choose **Extract prospect to LeadScout**. It opens as a side panel, so it stays visible while you browse.
+
+| Action | What it reads |
+|---|---|
+| **Extract current page** | A LinkedIn profile (`/in/`), a LinkedIn people-search or list page, or a company team/about page — including JSON-LD `Person`/`Organization` data, team cards, `mailto:` links and `linkedin.com/in/` anchors |
+| **Right-click → Extract prospect** | Your text selection ("Asha Shah — CTO at Acme Corp", or name, role and company on separate lines), plus the page it came from |
+| **＋ Row** | An empty row you type into |
+| **Resolve missing** | Fills only blank `LINKEDIN_URL` cells, one paced lookup at a time |
+
+The table itself:
+
+- A sticky header with the exact ten columns, and every cell editable in place.
+- A link icon on `WEBSITE_NAME` and `LINKEDIN_URL`; both open in a new tab.
+- Dedupe by profile URL first, then by email and name. Re-extracting the same page fills blanks instead of adding duplicates.
+- Rows persist in `chrome.storage.local`, so a browser restart does not lose your table.
+- The designation list and the filter box narrow the rows on screen, and **CSV** downloads exactly those rows: the ten-column CSV with a UTF-8 BOM, the same file the popup gives you.
+
+<img src="assets/screens/workspace.jpg" width="100%" alt="The LeadScout workspace, a side panel with a ten-column table of six people, a Verified Direct badge, an Auto-Resolved badge and a Verify link">
+
+### How a missing LinkedIn URL is resolved
+
+1. **Direct** — the extractor already found a `/in/` or `/pub/` anchor beside that person. Shown as **Verified Direct**.
+2. **Search** — a paced lookup, `site:linkedin.com/in/ "First Last" "Company"` (the designation when the company is blank), asked of your [saved search key](#when-linkedin_url-is-blank) and of Bing when there is none. A result is accepted only when its own title or snippet contains every name token. Shown as **Auto-Resolved**.
+3. **Nothing found** — the cell stays empty, a **Needs Review** / **Verify** badge opens a search you can check yourself, and you can paste the address by hand.
+
+Lookups run one at a time, about 1.9 s apart. If Bing raises a captcha or a consent screen the resolver stops and tells you, instead of hammering the page. No profile address is ever constructed from a name.
+
+## When `LINKEDIN_URL` is blank
+
+Research writes a profile address only when it has seen one for that person. Many companies offer none — their leadership page publishes no profile links and their searches return none — so the column can come back empty while a public profile exists. The empty cell is deliberate: an address is never built from a name.
+
+To look those people up without running the research again, press **Find missing LinkedIn URLs** under the table, on the popup or the full results page. It appears once research has finished and there is someone left to look up, and the line under it says how many people have no address and how many of those have not been searched for yet.
+
+- One person at a time, about two seconds apart, at most **6 people per company per press**. A later press looks up people who have not been searched for yet before it repeats anyone, so a pass that Bing cut short never blocks the rest of the queue.
+- A result is used only when its own headline is that person's name and the headline or snippet names the company. A same-name profile that names no company is left out, and the empty cell's tooltip gives you the search to check it by hand.
+- The pass stops early and says so when Bing twice in a row answers with a page that has nothing to do with the names, a human check or a consent screen. Nobody is marked "no profile" on a page like that, and the next press carries on.
+- Hover any empty cell for its reason: not looked up yet; searched and no profile of theirs at the company; a same-name profile without the company; no results from the search; a page the search could not answer properly; a human check that stopped the lookup.
+
+**Why Bing alone is not enough.** When Bing limits automated searches from a network, it does not refuse. It answers a lookup for a person's name with results for some other question — under the title of the one that was asked — so there is nothing to read from the page and the column stays empty. No query shape gets around it: measured from one such network, Bing answered five different shapes of the same lookup with unrelated results, on its results page and on its RSS feed alike, in a headless and in a visible browser. LeadScout fills nothing from a page like that, and says that this is what happened.
+
+**A search key makes the lookup reliable.** Save a free key from [serper.dev](https://serper.dev) — 2,500 queries, no card — under **Settings → API keys** (a Brave Search API key works the same way). Each person is then looked up through that service instead. It is asked directly, so it answers the same way from any network, and it is held to the same strict rule: one query per person, two at most. Bing is read only when there is no key or the key is not accepted — the line under the button says which one a press will ask, and **Test profile search** in Settings checks the key with one real query.
+
+<img src="assets/screens/settings-search.jpg" width="100%" alt="Settings, LinkedIn profile search: Serper chosen, the explanation of what the key changes, and a Test profile search button">
+
+The same lookup can also run while research is in progress — switch on **Fill missing LinkedIn URLs during research** in Settings. It is off by default because it adds up to six searches per company, and on Bing alone that can use up its patience before the research itself is done.
 
 ## Keys (all optional)
 
@@ -122,16 +153,50 @@ Works with zero keys — public Bing results only. To fill more fields:
 | Gemini | [aistudio.google.com](https://aistudio.google.com) | web-grounded recovery for thin companies |
 | OpenRouter | [openrouter.ai](https://openrouter.ai) | free Llama models |
 | Hunter.io | [hunter.io](https://hunter.io) | verified emails (~25 domain searches/mo free) |
+| Serper | [serper.dev](https://serper.dev) | the LinkedIn profile lookup — 2,500 free queries, no card |
+| Brave Search | [brave.com/search/api](https://brave.com/search/api) | the LinkedIn profile lookup — Brave's own index |
 | Custom | your endpoint | any OpenAI-compatible API |
 
-Settings → **API keys** saves each key into this browser only, with an optional expiry date so you remember to rotate it. There's a Test key button next to every field.
+Settings → **API keys** saves each key into this browser only, with an optional expiry date so you remember to rotate it. There is a **Test key** button next to every field. A search key travels in a request header, never in a URL.
 
-## Accuracy rules (enforced in code)
+Settings → **LinkedIn profile search** chooses which one the lookup asks: Serper (the default), Brave Search, or **Bing only**, so that a saved key is left alone.
 
-- A profile URL is kept only if it came from a real search result for that company — or from the company's own leadership page, with the source linked in the UI.
+## How it stays honest
+
+> [!IMPORTANT]
+> **Nothing is invented.** A cell holds a value only when a source published it. A missing value stays empty — it is never guessed, generated or patched over.
+
+These rules are enforced in code:
+
+- A profile address is kept only if it came from a real search result for that company — or from the company's own leadership page, with the source linked in the UI.
+- A search key is held to that same rule. It is a different route to the results, not a licence to guess: its answer is used only when a result's headline is the person's name and names the company, and an honest "nothing indexed" is kept as exactly that.
 - The AI can only propose people whose names already appear in that company's own results; roles are re-read from the evidence, not taken from the model.
-- If a company's own website lists its leadership, those rows are marked **Official** in the UI with the page linked.
+- If a company's own website lists its leadership, those rows are marked **Official** in the UI, with the page linked.
 - Someone flagged as possibly no longer in that role is left out of the table and of the CSV. Troubleshoot says how many were left out.
+
+## Troubleshoot
+
+If a column looks empty, a button does nothing or a download does not arrive: press **Troubleshoot**. It is in the popup's top bar, under the results, on the full results page and in the workspace.
+
+It checks the extension and the export itself, then says what is wrong and why:
+
+- whether the background part of the extension is running, and whether it is the same version as the page
+- whether every button on the page is connected
+- whether the export would contain rows right now — it builds the CSV and reads it back to confirm ten columns
+- how full each column is, and the real reason a column is sparse (for example: the LinkedIn lookup covers at most 6 people per company per run or press, no Hunter.io key is saved, or Bing stopped the lookup with a human check)
+- whether a filter or a designation is narrowing what gets exported, and who was left out as a possibly-past role
+- whether the LinkedIn lookup depends on Bing alone — and, when Bing is limiting the network, that a free search key is the way out — and whether a saved search key is being accepted
+
+Where a fix is a single action, the finding has a button for it: reload the extension, show everything again, resume research, retry failed companies, refresh the data, run **Find missing LinkedIn URLs**, open Settings at the search key. **Copy report** puts the whole diagnosis on the clipboard, so you can paste it into an issue or a message.
+
+When an export would produce no rows, LeadScout does not save an empty file. It opens Troubleshoot on the reason instead.
+
+<details>
+<summary>The Troubleshoot panel, on the demo run above</summary>
+
+<img src="assets/screens/troubleshoot.jpg" width="100%" alt="The Troubleshoot panel over the results page: a warning that the profile lookup is switched off for research runs, the background worker running, the CSV export check passed, and notes on email, AI enrichment and the missing search key, each with its fix">
+
+</details>
 
 ## Notes
 
@@ -143,14 +208,23 @@ Settings → **API keys** saves each key into this browser only, with an optiona
 
 | Version | What changed |
 |---|---|
+| **2.7.0** | **Filter by designation.** A list beside the search box — on the popup, the full results page and the workspace — narrows the table to one job: CTO, CEO, founder, vice president, managing director, any C-level and more. It is built from the people on screen, so it offers only the roles somebody holds and how many hold each, and a title that names several roles ("Founder & CEO") appears under each. The title is read as written: a deputy or an assistant is not the role, an aide to the executive is not the executive, a chief of a craft is not a chief officer, and a former role is not held. The CSV follows the chosen designation, Troubleshoot names it, and **Show everything again** clears it. Search now finds a role however it is spelled (`CTO` finds "Chief Technology Officer"). A filter that leaves nobody is said in the table, with the way back — including the **Needs review** view, which used to go blank. |
+| **2.6.0** | **The LinkedIn lookup no longer depends on Bing's mood.** When Bing limits automated searches from a network it does not refuse — it answers a person's name with results for some other question, under the title of the one that was asked, so the column stayed empty and nothing said why. LeadScout now recognises that answer, says plainly that Bing is limiting the network, and never fills a cell from a page like that. New, optional **profile search key**: save a free Serper key (2,500 queries, no card — a Brave Search API key works the same way) and each person is looked up through that service instead, held to the same strict rule, one query per person and two at most. Bing is read only when there is no key or the key is not accepted, and the line under the button says which one a press will ask. **Test profile search** in Settings checks a key with one real query. Troubleshoot offers **Open Settings** at the key when the lookup depends on Bing alone, and the popup opens there. |
+| **2.5.7** | `LINKEDIN_URL` no longer stays empty when a profile was actually seen. Profiles at a `/pub/` address were dropped as they were found, an address with a sub-page (`/in/name/details/experience`) was kept on screen and blanked in the file, a leader named twice on a company page lost the link published beside them, and `/pub/` links in structured data were rewritten to `/in/`. One rule now decides what a person profile is — in discovery, the lookup, the table and the file. The lookup also finds a name with a middle initial and prefers the result whose own headline names the company. New **Find missing LinkedIn URLs** button under the table: it runs the per-person Bing lookup on finished results (6 people per company per press, about two seconds apart) instead of making you research everything again, and it stops with a reason when Bing answers with unrelated pages, a human check or a consent screen. A profile is still written only when a result names the person at the company. |
+
+<details>
+<summary>Earlier versions</summary>
+
+| Version | What changed |
+|---|---|
 | **2.5.6** | Two fixes for "13 companies, 12 empty". The shared Bing tab could end up on a dead frame after one company, so every later company reported *search results could not be read* — the reader now recreates the tab and retries, and the real error is recorded. The table is also **data only**: a company with no prospect contributes no row at all, no NO PROSPECT explanations. |
 | **2.5.5** | The crawler now follows the site's **own** links before guessing paths — it used to spend its whole page budget on `/leadership`, `/management`, … while the real `/about` page was never opened. Team grids built from plain elements (Framer/Webflow, no headings) are read too, and two accuracy nets run at the single point every candidate passes: a name containing role words is rejected, and a role that names another organisation ("Co-Founder of Chubbies and Loop", "Director of Whānau Advisory") never becomes an employee. Two Boxes went from 0 to 4 correct people with emails. |
 | **2.5.4** | `COUNTRY` fills from the company's own search snippets when no page states an address — the same country must appear in at least two results that name the company, so a passing "expands to the US" cannot relabel it. Welspun now exports `India · Textiles · 50,000+ employees · welspun.com` with only `LINKEDIN_URL` blank. |
 | **2.5.3** | **Regression fix.** Per-person profile lookup now defaults to **off**, like the earlier builds. It used to run up to six extra Bing searches inside every company, which consumed the queue's search budget, triggered Bing's consent wall and left runs with no rows. Research is back to: rows with every fact it can source, and a blank LINKEDIN_URL when nothing was found. Turn lookup on in Settings when you want it. |
 | **2.5.2** | Optional **Fill empty cells with "Not Found"** (Settings, off by default) so a downloaded CSV shows every column populated; real values are never replaced and the default stays blank for clean CRM imports. Contact pages are now crawled for the registered address, and "Address:"/"Regd. office" phrases count as HQ evidence — that is where COUNTRY comes from. |
 | **2.5.1** | A company with no accepted person is now a **notice row** across the full width ("NO PROSPECT — JioMart — reason"), instead of that reason being painted into DESIGNATION, where it read like a person with a 12-line job title and put text in a column the CSV keeps empty. Leadership discovery also tries eight more about/board paths. |
-| **2.5.0** | The export is the ten-column CSV and nothing else: the 19-column "Full CSV" and every "Copy TSV" button are gone from the popup, the results page and the workspace. The workspace table is ten columns wide again (a row is deleted from inside its last cell). Column names are never shortened or clipped, the LinkedIn cell shows the address itself, and the table lists exactly the people the CSV writes. Row order now really follows priority (the comparison silently fell back to score before). New **🩺 Troubleshoot** panel explains an empty column, a dead button or a missing download and offers the fix. A real-browser test (`tools/e2e.ps1`) presses the actual buttons and reads the file. |
-| **2.4.2** | An export that would contain zero rows is refused with the counts that explain it ("1 companies, 1 people, 0 exportable rows — past-role or under review") instead of silently saving a header-only file. The results page gains **ⓘ Diagnostics**: one JSON with version, queue state and, per company, people vs exportable rows. |
+| **2.5.0** | The export is the ten-column CSV and nothing else: the 19-column "Full CSV" and every "Copy TSV" button are gone from the popup, the results page and the workspace. The workspace table is ten columns wide again (a row is deleted from inside its last cell). Column names are never shortened or clipped, the LinkedIn cell shows the address itself, and the table lists exactly the people the CSV writes. Row order now really follows priority (the comparison silently fell back to score before). New **Troubleshoot** panel explains an empty column, a dead button or a missing download and offers the fix. A real-browser test (`tools/e2e.ps1`) presses the actual buttons and reads the file. |
+| **2.4.2** | An export that would contain zero rows is refused with the counts that explain it ("1 companies, 1 people, 0 exportable rows — past-role or under review") instead of silently saving a header-only file. The results page gains **Diagnostics**: one JSON with version, queue state and, per company, people vs exportable rows. |
 | **2.4.1** | A blank screen can no longer happen silently: uncaught errors and rejected promises raise a readable banner, every button binds defensively (a missing element is skipped, not fatal), and an export with zero exportable rows is refused with a reason instead of saving a header-only file. |
 | **2.4.0** | Export pass: a **Full CSV (19 columns)** carries email status, LinkedIn source, HQ, company LinkedIn URL, role currency, priority, verification, evidence URL and source; **Copy TSV** pastes into columns when Excel ignores the comma delimiter; the company-link field stopped being validated as a person URL (it was always blank); RFC-4180 round-trip, quoting and no-column-shift are now regression-tested. |
 | **2.3.1** | Bug sweep: a page-wide email no longer attaches to every JSON-LD person; `in.linkedin.com` and `www.linkedin.com` are one identity (no duplicate rows, canonical CSV); the resolver circuit breaker clears on Resume; a consent/captcha during resolution now raises a visible notice instead of silently blanking; the panel works at 380px with an internal table scroll; empty rows no longer show a Verify link; “Asha at Acme” is rejected as a name. |
@@ -160,15 +234,28 @@ Settings → **API keys** saves each key into this browser only, with an optiona
 | **2.1.1** | Results tables mirror the CSV contract exactly; leaner README and artwork. |
 | **2.1.0** | Single 10-column CSV export across popup and results. |
 
+</details>
+
 ## Development
 
 ```bash
-node tools/test.mjs              # 119 checks: parsing, ranking, the CSV contract, the troubleshoot logic
-node tools/diag_linkcheck.mjs    # standalone module-link check
+node tools/test.mjs        # 183 logic checks: parsing, ranking, the CSV contract,
+                           # the troubleshoot logic, the designation filter,
+                           # the search-key adapter, the background script on fixed pages
+node tools/diag_linkcheck.mjs         # standalone module-link check
+node tools/eval-evidence.mjs          # role classifier and evidence verifier, synthetic cases
+node tools/live-eval-evidence.mjs --offline   # the same on stored public excerpts, no network
 powershell -ExecutionPolicy Bypass -File tools\e2e.ps1   # real-browser test
 ```
 
-The real-browser test starts a throwaway Microsoft Edge profile with this folder loaded as an extension, feeds it a known research result, presses the real **Download CSV** and **Copy CSV** buttons on every page, and reads back what came out. It checks that the header is exactly the ten columns, that every row has ten fields, that the table on screen reads like the file, and that Troubleshoot finds and fixes what it should. It takes about 20 seconds and leaves your own browser profile untouched.
+The real-browser test starts a throwaway Microsoft Edge profile with this folder loaded as an extension, feeds it a known research result, presses the real **Download CSV** and **Copy CSV** buttons on every page, chooses a designation in the real list, and reads back what came out. It checks that the header is exactly the ten columns, that every row has ten fields, that the table on screen reads like the file, and that Troubleshoot finds and fixes what it should — 122 checks, about 45 seconds on the machine it was written on. Your own browser profile is never touched.
+
+The pictures in this README are that test's work too. With `E2E_SHOTS` set, it also photographs the real pages with a fictional job, into `assets/screens/`:
+
+```powershell
+$env:E2E_SHOTS=1; powershell -ExecutionPolicy Bypass -File tools\e2e.ps1
+node tools/hero-static.mjs       # the still of the hero, derived from assets/hero.svg
+```
 
 It needs Microsoft Edge or a Chromium build. Google Chrome no longer loads an unpacked extension from the command line.
 
@@ -180,25 +267,20 @@ sidepanel.html/.css/.js  wide workspace: capture, edit, resolve, export
 content.js           on-page extractor (profile / list / team / selection)
 results.html/.js     full-page results view
 lib/                 parse · records · rank · ai · hunter · extract · keys · platform · verify-lead
-                     diagnose (troubleshoot logic) · troubleshoot (its panel) · ui-guard
-assets/              animated SVG previews
-tools/               unit tests, real-browser test, icon generator
+                     search (the optional profile search key) · designations (what a job title names)
+                     role-select (the designation list on a page) · diagnose (troubleshoot logic)
+                     troubleshoot (its panel) · ui-guard
+assets/              the README's hero and its still
+assets/screens/      the README's pictures, generated by the real-browser test
+tools/               logic tests, real-browser test, the hero's still, icon generator
 ```
 
-<div align="center">
-<img src="assets/divider.svg" width="100%">
-</div>
-
-<div align="center">
-<img src="assets/star-cta.svg" alt="Star the repo if LeadScout saved you time" width="100%">
-</div>
-
-<div align="center">
-<img src="assets/footer-cta.svg" alt="Install in two minutes: load unpacked, pin, export CSV" width="100%">
-</div>
+Found a problem? [Open an issue](https://github.com/siddhant-pardeshi/LeadScout/issues/new/choose) — its template asks for the Troubleshoot report, which has most of the answer in it. Want to change something? [CONTRIBUTING.md](CONTRIBUTING.md) has the one rule and the checks. [SECURITY.md](SECURITY.md) says what counts as a vulnerability and how to report one privately.
 
 <div align="center">
 
-Built by [siddhant-pardeshi](https://github.com/siddhant-pardeshi) · MIT — see [LICENSE](LICENSE)
+**Built by [siddhant-pardeshi](https://github.com/siddhant-pardeshi) · MIT — see [LICENSE](LICENSE)**
+
+If LeadScout saved you an afternoon, a star helps others find it.
 
 </div>

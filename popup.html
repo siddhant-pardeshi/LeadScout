@@ -81,7 +81,7 @@
       <div class="switches">
         <label class="switch"><input type="checkbox" id="optDeepScan" checked><span class="track"></span><span>Read LinkedIn pages for verified company facts</span></label>
         <label class="switch"><input type="checkbox" id="optEmails" checked><span class="track"></span><span>Include estimated emails (pattern-based, flagged unverified)</span></label>
-        <label class="switch"><input type="checkbox" id="optResolve" checked><span class="track"></span><span>Fill missing LinkedIn URLs (paced search, adds ~2 s per person)</span></label>
+        <label class="switch"><input type="checkbox" id="optResolve"><span class="track"></span><span>Fill missing LinkedIn URLs during research (paced search, adds ~2 s per person)</span></label>
         <label class="switch"><input type="checkbox" id="optFillMissing"><span class="track"></span><span>Fill empty cells with “Not Found” (off = blank)</span></label>
       </div>
       <button id="btnStart" class="btn primary big">▶&nbsp; Start research</button>
@@ -133,7 +133,13 @@
         <button class="chip" data-f="unverified">⚠ Unverified</button>
         <button class="chip" data-f="review">Needs review</button>
       </div>
-      <input id="resSearch" class="text-input" type="search" placeholder="Search name, designation, company…">
+      <div class="filter-tools">
+        <select id="resRole" class="role-select" aria-label="Filter by designation"
+          title="Show only the people whose designation names this role">
+          <option value="">All designations</option>
+        </select>
+        <input id="resSearch" class="text-input" type="search" placeholder="Search name, designation, company…">
+      </div>
       <div class="table-wrap">
         <table class="res-table">
           <thead>
@@ -146,6 +152,11 @@
           <tbody id="resBody"></tbody>
         </table>
       </div>
+      <div class="export-row">
+        <button id="btnFindMissing" class="btn ghost small hidden"
+          title="Look up each person who is still missing a profile — through the saved search key, or on Bing">🔎 Find missing LinkedIn URLs</button>
+      </div>
+      <p class="hint hidden" id="findMissingNote"></p>
       <div class="export-row main">
         <button id="btnDlCsv" class="btn primary big">⬇&nbsp; Download CSV — 10 prospect columns, opens in Excel</button>
       </div>
@@ -231,7 +242,40 @@
             </div>
             <label class="key-exp"><span>Expiry / rotation date</span><input type="date" id="setExpHunter"></label>
           </div>
+
+          <div class="key-row" data-provider="serper">
+            <div class="key-top"><span class="key-name">Serper <em>optional · LinkedIn profile search</em></span><span class="key-status none" id="keyStatusSerper">not saved</span></div>
+            <div class="key-line">
+              <input type="password" id="setKeySerper" class="text-input key-input" autocomplete="off" spellcheck="false" placeholder="Serper API key">
+              <button class="btn ghost small" data-key-save="serper">Save</button>
+              <button class="icon-btn tiny" data-key-clear="serper" title="Remove saved key" aria-label="Remove Serper key">✕</button>
+            </div>
+            <label class="key-exp"><span>Expiry / rotation date</span><input type="date" id="setExpSerper"></label>
+          </div>
+
+          <div class="key-row" data-provider="brave">
+            <div class="key-top"><span class="key-name">Brave Search <em>optional · LinkedIn profile search</em></span><span class="key-status none" id="keyStatusBrave">not saved</span></div>
+            <div class="key-line">
+              <input type="password" id="setKeyBrave" class="text-input key-input" autocomplete="off" spellcheck="false" placeholder="Brave Search API subscription token">
+              <button class="btn ghost small" data-key-save="brave">Save</button>
+              <button class="icon-btn tiny" data-key-clear="brave" title="Remove saved key" aria-label="Remove Brave Search key">✕</button>
+            </div>
+            <label class="key-exp"><span>Expiry / rotation date</span><input type="date" id="setExpBrave"></label>
+          </div>
         </details>
+
+        <div class="card-head mt" id="profileSearchHead"><h2>LinkedIn profile search</h2></div>
+        <label class="opt">
+          <span>Look up missing LinkedIn URLs with</span>
+          <select id="setSearchProvider">
+            <option value="serper">Serper — Google results · free key at serper.dev</option>
+            <option value="brave">Brave Search API — brave.com/search/api</option>
+            <option value="bing">Bing only — no key; Bing limits automated searches on some networks</option>
+          </select>
+        </label>
+        <p class="kv-help" id="profileSearchHelp">The lookup reads Bing's results page by default. When Bing limits automated searches from a network, it answers a name with unrelated results and the LINKEDIN_URL column stays empty. With a search key saved, each person is looked up there instead — one query per person, two at most.</p>
+        <button id="btnTestSearch" class="btn ghost small">🔎 Test profile search</button>
+        <span id="searchTestResult" class="test-result"></span>
         <div id="customFields" class="hidden">
           <label class="opt"><span>Custom base URL (e.g. https://api.example.com/v1)</span><input type="text" id="setCustomBase" class="text-input" placeholder="https://api.example.com/v1"></label>
           <label class="opt"><span>Custom model id</span><input type="text" id="setCustomModel" class="text-input" placeholder="gpt-4o-mini"></label>

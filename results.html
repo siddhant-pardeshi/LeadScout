@@ -57,8 +57,14 @@
         <button class="chip" data-f="unverified">⚠ Unverified</button>
         <button class="chip" data-f="review">Needs review</button>
       </div>
-      <input id="resSearch" class="text-input" type="search"
-        placeholder="Search name, designation, company, industry…" style="max-width: 420px; margin-bottom: 10px;">
+      <div class="filter-tools" style="margin-bottom: 10px;">
+        <select id="resRole" class="role-select" aria-label="Filter by designation"
+          title="Show only the people whose designation names this role">
+          <option value="">All designations</option>
+        </select>
+        <input id="resSearch" class="text-input" type="search"
+          placeholder="Search name, designation, company, industry…">
+      </div>
       <div class="table-wrap">
         <table class="res-table">
           <thead>
@@ -71,6 +77,11 @@
           <tbody id="resBody"></tbody>
         </table>
       </div>
+      <div class="export-row">
+        <button id="btnFindMissing" class="btn ghost small hidden"
+          title="Look up each person who is still missing a profile — through the saved search key, or on Bing">🔎 Find missing LinkedIn URLs</button>
+      </div>
+      <p class="hint hidden" id="findMissingNote"></p>
       <p class="hint" id="truncateNote"></p>
     </div>
   </main>

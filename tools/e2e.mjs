@@ -7,7 +7,7 @@
 //
 //   powershell -ExecutionPolicy Bypass -File tools\e2e.ps1
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 // ------------------------------------------------------------ expectations ----
@@ -16,6 +16,9 @@ const CONTRACT = [
   'PROSPECT_FIRST_NAME', 'PROSPECT_LAST_NAME', 'DESIGNATION', 'EMAIL_ID', 'COMPANY_NAME',
   'COMPANY_SIZE', 'COUNTRY', 'INDUSTRY_TYPE', 'WEBSITE_NAME', 'LINKEDIN_URL'
 ];
+
+/** A profile address the per-person lookup found for one of the seeded people. */
+const FOUND_BY_LOOKUP = 'https://www.linkedin.com/in/jose-garcia-2b7c9d1/';
 
 const acme = {
   id: 'c1', input: 'https://www.linkedin.com/company/acme/', type: 'url', slug: 'acme',
@@ -27,15 +30,19 @@ const acme = {
     { name: 'Jane Doe', designation: 'Chief Technology Officer', url: 'https://www.linkedin.com/in/jane-doe/?trk=public',
       urlVerified: true, currentEmployer: 'current', sourceType: 'linkedin', cat: 'C-Suite',
       pri: 1, score: 110, priority: 'P1', email: 'jane.doe@acme.io', emailStatus: 'pattern from Hunter.io (domain-verified)' },
-    { name: 'José García', designation: 'VP of Engineering, Acme', url: '',
-      urlVerified: false, currentEmployer: 'official', sourceType: 'official', cat: 'Engineering',
+    // Found by the per-person profile lookup: a real address that was not a
+    // search-result hit, so it is labelled "found by a profile search".
+    { name: 'José García', designation: 'VP of Engineering, Acme', url: FOUND_BY_LOOKUP,
+      urlVerified: false, linkedinSource: 'search', resolveState: 'auto',
+      currentEmployer: 'official', sourceType: 'official', cat: 'Engineering',
       evidenceUrl: 'https://www.acme.example/leadership', pri: 2, score: 90, priority: 'P2' },
     // A past role is listed in the UI but must never reach the CSV.
     { name: 'Old Hand', designation: 'Former CEO', url: 'https://www.linkedin.com/in/old-hand/',
       urlVerified: true, currentEmployer: 'review-past', cat: 'C-Suite', pri: 1, score: 80, priority: 'P1' },
     // A company page is not a person, so its LINKEDIN_URL must stay blank.
+    // The lookup ran for this person and found nothing, which is a final answer.
     { name: 'Bad Link', designation: 'Head of Product', url: 'https://www.linkedin.com/company/acme/',
-      urlVerified: false, currentEmployer: 'current', cat: 'Product', pri: 2, score: 60, priority: 'P2' }
+      urlVerified: false, resolveState: 'no_match', currentEmployer: 'current', cat: 'Product', pri: 2, score: 60, priority: 'P2' }
   ],
   discovery: { resolve: { attempts: 2, resolved: 1, state: 'ok' } }
 };
@@ -47,7 +54,8 @@ const lupin = {
   website: 'https://www.lupin.com', country: '', factSource: 'linkedin',
   status: 'done', outcome: '', error: '',
   people: [
-    { name: 'Nilesh D Gupta', designation: 'Managing Director', url: '',
+    // The lookup searched for this person and Bing returned nothing: a final answer.
+    { name: 'Nilesh D Gupta', designation: 'Managing Director', url: '', resolveState: 'no_match',
       urlVerified: false, currentEmployer: 'official', sourceType: 'official', cat: 'C-Suite',
       evidenceUrl: 'https://www.lupin.com/leadership', pri: 1, score: 100, priority: 'P1' }
   ],
@@ -81,13 +89,47 @@ const SEED_ROWS = [
     company: 'Lupin limited', companySize: '', country: '', industry: '', website: 'lupin.com', linkedinUrl: '', status: '', source: 'test' }
 ];
 
+// A finished run whose two people have no profile address and have not been
+// looked up yet, and a Serper key saved in Settings.
+const RHEA_PROFILE = 'https://www.linkedin.com/in/rhea-malhotra-59446516/';
+const KEY_JOB = {
+  running: false, paused: false, cursor: 1, doneCount: 1, perCompanyMs: 1200,
+  startedAt: 1, finishedAt: 2, updatedAt: 3, attention: null, searchKeyError: null,
+  queue: [{ id: 'k1', type: 'name', slug: 'meridian-industries-group', name: 'Meridian Industries',
+    input: 'Meridian Industries', status: 'done', error: '' }],
+  results: [{
+    id: 'k1', input: 'Meridian Industries', type: 'name', slug: 'meridian-industries-group',
+    url: 'https://www.linkedin.com/company/meridian-industries-group/', name: 'Meridian Industries',
+    industry: 'Chemicals', size: '10,001+ employees', hq: 'Mumbai, Maharashtra, India',
+    website: 'https://www.meridian.example', country: 'India', factSource: 'linkedin',
+    status: 'done', outcome: '', error: '',
+    people: [
+      { name: 'Rhea Malhotra', designation: 'Chief Financial Officer', url: '', urlVerified: false,
+        currentEmployer: 'official', sourceType: 'official', cat: 'C-Suite', pri: 1, score: 100, priority: 'P1',
+        evidenceUrl: 'https://www.meridian.example/leadership' },
+      { name: 'Arun Nair', designation: 'Chief Operating Officer', url: '', urlVerified: false,
+        currentEmployer: 'official', sourceType: 'official', cat: 'C-Suite', pri: 1, score: 90, priority: 'P1',
+        evidenceUrl: 'https://www.meridian.example/leadership' }
+    ],
+    discovery: { resolve: { attempts: 0, resolved: 0, state: 'none' } }
+  }]
+};
+const keySettings = (serper) => ({
+  provider: 'none', keys: { groq: '', gemini: '', openrouter: '', custom: '', hunter: '', serper, brave: '' },
+  models: { groq: '', gemini: '', openrouter: '', custom: '' }, customBase: '', customModel: '',
+  scanMode: 'standard', deepScan: true, resolveProfiles: false, maxResolvePerCompany: 6,
+  includeEmails: true, fillMissing: false, aiAssist: false, bingDelayMs: 2200,
+  searchHost: 'www.bing.com', searchProvider: 'serper', theme: 'dark'
+});
+
 // The rows the download must contain, in order.
 // Rows come out by company name, then by priority and score: P1 before P2.
+// The grid lists people only — a company without one writes no row at all.
 const EXPECTED_ROWS = [
   ['Jane', 'Doe', 'Chief Technology Officer', 'jane.doe@acme.io', 'Acme Corp', '201-500 employees',
     'India', 'Software Development', 'acme.example', 'https://www.linkedin.com/in/jane-doe/'],
   ['José', 'García', 'VP of Engineering, Acme', '', 'Acme Corp', '201-500 employees',
-    'India', 'Software Development', 'acme.example', ''],
+    'India', 'Software Development', 'acme.example', FOUND_BY_LOOKUP],
   ['Bad', 'Link', 'Head of Product', '', 'Acme Corp', '201-500 employees',
     'India', 'Software Development', 'acme.example', ''],
   ['Nilesh', 'D Gupta', 'Managing Director', '', 'Lupin limited', '26,000+ employees',
@@ -99,6 +141,81 @@ const EXPECTED_WORKSPACE_ROWS = [
     'India', 'Software Development', 'acme.example', 'https://www.linkedin.com/in/asha-shah/'],
   ['Ravi', 'Kumar Rao', 'Head of AI', '', 'Lupin limited', '', '', '', 'lupin.com', '']
 ];
+
+// A finished run for README's pictures. Everything in it is fictional: the
+// domains end in .example, which is reserved for examples, and the profile
+// addresses are sample handles. The statuses are the ones the extension writes.
+const demoPerson = (over) => ({
+  urlVerified: false, currentEmployer: 'current', sourceType: 'linkedin', cat: 'C-Suite',
+  pri: 1, score: 100, priority: 'P1', ...over
+});
+// Finished three quarters of an hour ago, so Troubleshoot reads it as fresh.
+const DEMO_FINISHED = Date.now() - 45 * 60000;
+const DEMO_JOB = {
+  running: false, paused: false, cursor: 3, doneCount: 3, perCompanyMs: 1400,
+  startedAt: DEMO_FINISHED - 5 * 60000, finishedAt: DEMO_FINISHED, updatedAt: DEMO_FINISHED, attention: null,
+  queue: [
+    { id: 'd1', type: 'url', slug: 'acme-corp', name: null, input: 'https://www.linkedin.com/company/acme-corp/', status: 'done', error: '' },
+    { id: 'd2', type: 'name', slug: 'meridian-industries', name: 'Meridian Industries', input: 'meridian industries', status: 'done', error: '' },
+    { id: 'd3', type: 'name', slug: 'northwind-labs', name: 'Northwind Labs', input: 'northwindlabs.io', status: 'done', error: '' }
+  ],
+  results: [
+    { id: 'd1', input: 'https://www.linkedin.com/company/acme-corp/', type: 'url', slug: 'acme-corp',
+      url: 'https://www.linkedin.com/company/acme-corp/', name: 'Acme Corp',
+      industry: 'Software Development', size: '201-500 employees', hq: 'Pune, Maharashtra, India',
+      website: 'https://www.acme-corp.example/about', country: 'India', factSource: 'linkedin',
+      status: 'done', outcome: '', error: '',
+      people: [
+        demoPerson({ name: 'Asha Shah', designation: 'Chief Technology Officer',
+          url: 'https://www.linkedin.com/in/asha-shah-9f3k/', urlVerified: true,
+          email: 'asha.shah@acme.example', emailStatus: 'pattern from Hunter.io (domain-verified)' }),
+        demoPerson({ name: 'Meera Iyer', designation: 'Chief Executive Officer', score: 110 })
+      ] },
+    { id: 'd2', input: 'meridian industries', type: 'name', slug: 'meridian-industries',
+      url: 'https://www.linkedin.com/company/meridian-industries/', name: 'Meridian Industries',
+      industry: 'Industrial Automation', size: '1,001-5,000 employees', hq: 'Mumbai, Maharashtra, India',
+      website: 'https://www.meridian.example', country: 'India', factSource: 'linkedin',
+      status: 'done', outcome: '', error: '',
+      people: [
+        demoPerson({ name: 'Diego Marín', designation: 'VP of Engineering', cat: 'Engineering', pri: 2, score: 90, priority: 'P2',
+          currentEmployer: 'official', sourceType: 'official', evidenceUrl: 'https://www.meridian.example/leadership',
+          url: 'https://www.linkedin.com/in/diego-marin-4c8t/', linkedinSource: 'search',
+          resolveState: 'auto', foundBy: 'serper', searchedBy: 'serper' }),
+        demoPerson({ name: 'Lena Fischer', designation: 'CTO', score: 96,
+          url: 'https://www.linkedin.com/in/lena-fischer-2m6b/', urlVerified: true })
+      ] },
+    { id: 'd3', input: 'northwindlabs.io', type: 'name', slug: 'northwind-labs',
+      url: 'https://www.linkedin.com/company/northwind-labs/', name: 'Northwind Labs',
+      industry: 'Research Services', size: '51-200 employees', hq: 'Bengaluru, Karnataka, India',
+      website: 'https://www.northwind.example', country: 'India', factSource: 'linkedin',
+      status: 'done', outcome: '', error: '',
+      people: [
+        demoPerson({ name: 'Priya Kumar', designation: 'Head of AI', cat: 'AI & Automation', pri: 2, score: 92, priority: 'P2',
+          email: 'priya@northwind.example', emailStatus: 'estimated — unverified',
+          resolveState: 'empty', searchedBy: 'serper' }),
+        demoPerson({ name: 'Tom Becker', designation: 'CFO & Co-Founder', score: 88,
+          currentEmployer: 'official', sourceType: 'official', evidenceUrl: 'https://www.northwind.example/about',
+          url: 'https://www.linkedin.com/in/tom-becker-7q1d/', linkedinSource: 'official-page' })
+      ] }
+  ]
+};
+
+// The same people as workspace rows, for the side panel's picture.
+const DEMO_ROWS = [
+  ['Asha', 'Shah', 'Chief Technology Officer', 'asha.shah@acme.example', 'Acme Corp', '201-500 employees',
+    'India', 'Software Development', 'acme-corp.example', 'https://www.linkedin.com/in/asha-shah-9f3k/', 'direct'],
+  ['Meera', 'Iyer', 'Chief Executive Officer', '', 'Acme Corp', '201-500 employees',
+    'India', 'Software Development', 'acme-corp.example', '', ''],
+  ['Diego', 'Marín', 'VP of Engineering', '', 'Meridian Industries', '1,001-5,000 employees',
+    'India', 'Industrial Automation', 'meridian.example', 'https://www.linkedin.com/in/diego-marin-4c8t/', 'auto'],
+  ['Lena', 'Fischer', 'CTO', '', 'Meridian Industries', '1,001-5,000 employees',
+    'India', 'Industrial Automation', 'meridian.example', 'https://www.linkedin.com/in/lena-fischer-2m6b/', 'auto'],
+  ['Priya', 'Kumar', 'Head of AI', 'priya@northwind.example', 'Northwind Labs', '51-200 employees',
+    'India', 'Research Services', 'northwind.example', '', 'review'],
+  ['Tom', 'Becker', 'CFO & Co-Founder', '', 'Northwind Labs', '51-200 employees',
+    'India', 'Research Services', 'northwind.example', 'https://www.linkedin.com/in/tom-becker-7q1d/', 'direct']
+].map(([firstName, lastName, designation, email, company, companySize, country, industry, website, linkedinUrl, status]) =>
+  ({ firstName, lastName, designation, email, company, companySize, country, industry, website, linkedinUrl, status, source: 'test' }));
 
 // ------------------------------------------------------------------ utils ----
 
@@ -304,14 +421,14 @@ console.log('loaded "' + loaded.name + '" as ' + extId +
   ' (found ' + ((Date.now() - loadStartedAt) / 1000).toFixed(1) + ' s after the first look; ' +
   'the browser was left alone for its first ' + Math.round(SETTLE_MS / 1000) + ' s)');
 
-/** Open one extension page and keep a handle on it. */
-async function openPage(path, width, height) {
+/** Open one extension page and keep a handle on it. `scale` is the pixel ratio it is drawn and captured at. */
+async function openPage(path, width, height, scale = 1) {
   const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
   await browser.send('Runtime.enable', {}, sessionId);
   await browser.send('Page.enable', {}, sessionId);
   await browser.send('Emulation.setDeviceMetricsOverride',
-    { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+    { width, height, deviceScaleFactor: scale, mobile: false }, sessionId);
   const errors = [];
   browser.on('Runtime.exceptionThrown', (p, sid) => {
     if (sid === sessionId) errors.push('exception: ' + ((p.exceptionDetails.exception && p.exceptionDetails.exception.description) || p.exceptionDetails.text));
@@ -338,8 +455,9 @@ async function openPage(path, width, height) {
       }
       return r.result.value;
     },
-    async shot(file) {
-      const { data } = await browser.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+    async shot(file, options = {}) {
+      const { data } = await browser.send('Page.captureScreenshot',
+        { format: 'png', ...options }, sessionId);
       writeFileSync(file, Buffer.from(data, 'base64'));
     },
     async close() { await browser.send('Target.closeTarget', { targetId }); }
@@ -411,6 +529,139 @@ const closePanel = `(() => { document.dispatchEvent(new KeyboardEvent('keydown',
 const pickFilter = (name) => `(() => { const c = [...document.querySelectorAll('#filterRow .chip')].find(x => x.dataset.f === ${JSON.stringify(name)}); if (!c) return false; c.click(); return true; })()`;
 const activeFilter = `((document.querySelector('#filterRow .chip.active') || {}).dataset || {}).f || ''`;
 
+/** The designation list on a page ("resRole" on the popup and the results page, "role" in the workspace). */
+const roleList = `(() => {
+  const s = document.getElementById('resRole') || document.getElementById('role');
+  if (!s) return null;
+  const text = (el) => el.textContent.replace(/\\s+/g, ' ').trim();
+  return {
+    chosen: s.value, lit: s.classList.contains('on'), ariaLabel: s.getAttribute('aria-label'),
+    entries: [...s.children].map(g => g.tagName === 'OPTGROUP'
+      ? g.label + ': ' + [...g.children].map(text).join(' | ') : text(g))
+  };
+})()`;
+
+/** Choose a role the way the change reaches the page: set the value, fire "change". */
+const pickRole = (id, value) => `(() => { const s = document.getElementById(${JSON.stringify(id)}); if (!s) return false;
+  s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value === ${JSON.stringify(value)}; })()`;
+
+/** Type into a search box: set the text, fire "input". */
+const typeSearch = (id, text) => `(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false;
+  el.value = ${JSON.stringify(text)}; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`;
+
+/** The last cell of every person row: its text, its link (if any) and its tooltip. */
+const linkedinCells = `(() => [...document.querySelectorAll('.res-table tbody tr')].map(tr => {
+  const td = tr.lastElementChild;
+  const a = td.querySelector('a');
+  return { name: tr.children[0].textContent + ' ' + tr.children[1].textContent,
+    text: td.textContent.trim(), href: a ? a.href : '', title: td.title, hasLink: !!a };
+}))()`;
+
+/** The "Find missing LinkedIn URLs" control: is the button offered, and what does the line under it say. */
+const findMissingState = `(() => {
+  const b = document.getElementById('btnFindMissing');
+  const n = document.getElementById('findMissingNote');
+  return { there: !!b, button: !!b && !b.classList.contains('hidden'), disabled: !!b && b.disabled,
+    note: n ? n.textContent.replace(/\\s+/g, ' ').trim() : '' };
+})()`;
+
+/** The tooltip of the link in a person's LINKEDIN_URL cell (its row is found by first name). */
+const linkedinLinkTitle = (firstName) => `(() => {
+  const tr = [...document.querySelectorAll('.res-table tbody tr')].find(r => r.children[0].textContent.trim() === ${JSON.stringify(firstName)});
+  const a = tr && tr.lastElementChild.querySelector('a');
+  return a ? a.title : null;
+})()`;
+
+/** What the job in storage says about a person, after a lookup. */
+const personState = (firstName) => `chrome.storage.local.get('job').then(v => {
+  const p = ((v.job.results[0] || {}).people || []).find(x => x.name.split(' ')[0] === ${JSON.stringify(firstName)}) || null;
+  return p && { url: p.url, resolveState: p.resolveState, foundBy: p.foundBy, searchedBy: p.searchedBy };
+})`;
+
+/**
+ * Stand in for the search API on the network. The worker's real fetch() to
+ * Serper is answered from here, in the shape Serper documents, and every
+ * request is recorded. Call `attach()` after waking the worker: a service
+ * worker that was restarted is a new target.
+ */
+async function standInForSearchApi(extId, bodyFor) {
+  const standIn = { calls: [], errors: [], status: 200, sessions: new Set() };
+  browser.on('Fetch.requestPaused', (p, sid) => {
+    if (!standIn.sessions.has(sid)) return;
+    const request = p.request;
+    const call = { url: request.url, method: request.method, headers: request.headers, body: JSON.parse(request.postData || '{}') };
+    standIn.calls.push(call);
+    const body = standIn.status === 200 ? bodyFor(call) : { message: 'not allowed' };
+    // The id of the paused request is `requestId` on the event itself. An
+    // answer that does not arrive leaves it paused, and the worker's own
+    // timeout is what ends the wait — so a failure here is kept, not hidden.
+    browser.send('Fetch.fulfillRequest', {
+      requestId: p.requestId, responseCode: standIn.status,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+      body: Buffer.from(JSON.stringify(body)).toString('base64')
+    }, sid).catch((e) => { standIn.errors.push(String((e && e.message) || e)); });
+  });
+  standIn.attach = async () => {
+    const { targetInfos } = await browser.send('Target.getTargets');
+    const worker = targetInfos.find(t => t.type === 'service_worker' &&
+      t.url.startsWith('chrome-extension://' + extId + '/'));
+    if (!worker) throw new Error('the service worker is not running');
+    if (standIn.workerId === worker.targetId) return;
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+    await browser.send('Fetch.enable', { patterns: [{ urlPattern: 'https://google.serper.dev/*' }] }, sessionId);
+    standIn.sessions.add(sessionId);
+    standIn.workerId = worker.targetId;
+  };
+  return standIn;
+}
+
+/** Serper's answer for the people of KEY_JOB: Rhea's profile is there, Arun has none indexed. */
+const serperBody = (call) => {
+  const q = call.body.q || '';
+  if (q === 'site:linkedin.com/in "Satya Nadella"') {
+    return { searchParameters: { q, type: 'search' }, organic: [
+      { title: 'Satya Nadella - Microsoft | LinkedIn', link: 'https://www.linkedin.com/in/satyanadella/', snippet: 'Chairman and CEO of Microsoft.', position: 1 }
+    ] };
+  }
+  if (q === 'site:linkedin.com/in "Rhea Malhotra"') {
+    return { searchParameters: { q, type: 'search' }, organic: [
+      { title: 'Rhea Malhotra - Executive Accountant at Harry Fashion LLP | LinkedIn', link: 'https://www.linkedin.com/in/rhea-malhotra',
+        snippet: 'Executive Accountant at Harry Fashion LLP.', position: 1 },
+      { title: 'Rhea Malhotra - Chief Financial Officer - Meridian Industries | LinkedIn', link: 'https://in.linkedin.com/in/rhea-malhotra-59446516',
+        snippet: 'Chief Financial Officer at Meridian Industries.', position: 2 }
+    ] };
+  }
+  return { searchParameters: { q, type: 'search' }, organic: [] };
+};
+
+/**
+ * The LINKEDIN_URL column on one page, against the CSV: a found profile is a
+ * real link whose address and text are the CSV value; an empty cell has no
+ * link and says why; the lookup control is offered only when it could act.
+ */
+async function checkLinkedinColumn(label, page) {
+  const cells = await page.eval(linkedinCells);
+  const byName = Object.fromEntries(cells.map(c => [c.name, c]));
+  const found = byName['José García'];
+  check(label + ': a profile found by the lookup is a real link whose address and text are exactly the CSV value',
+    !!found && found.hasLink && found.href === FOUND_BY_LOOKUP && found.text === FOUND_BY_LOOKUP, JSON.stringify(found));
+  const hit = byName['Jane Doe'];
+  check(label + ': a profile found while researching is the same link, with its tracking removed',
+    !!hit && hit.hasLink && hit.href === 'https://www.linkedin.com/in/jane-doe/' && hit.text === 'https://www.linkedin.com/in/jane-doe/',
+    JSON.stringify(hit));
+  const blank = byName['Nilesh D Gupta'];
+  check(label + ': a blank LinkedIn cell holds no link and its tooltip says why it is empty',
+    !!blank && !blank.hasLink && blank.text === '' && /Searched for this name/.test(blank.title), JSON.stringify(blank));
+  const bad = byName['Bad Link'];
+  check(label + ': a company page stored where a person link belongs is neither a link nor text',
+    !!bad && !bad.hasLink && bad.text === '', JSON.stringify(bad));
+  const control = await page.eval(findMissingState);
+  check(label + ': "Find missing LinkedIn URLs" is not offered once everyone has been searched for',
+    control.there && control.button === false, JSON.stringify(control));
+  check(label + ': the line under the results says the cells are empty because nothing tied these people to the company',
+    /2 people have no LinkedIn URL: no profile turned up that ties any of them to their company/.test(control.note), control.note);
+}
+
 async function verifyCsv(label, text, expectedRows) {
   const table = parseCsv(text);
   check(label + ': header is exactly the 10-column contract', same(table[0], CONTRACT), JSON.stringify(table[0]));
@@ -441,15 +692,16 @@ try {
     !!(ping && ping.ok && ping.version === manifestVersion), JSON.stringify(ping));
   check('popup: table header is exactly the 10-column contract', same(s.headers, CONTRACT), JSON.stringify(s.headers));
   check('popup: every on-screen person row reads exactly like its CSV row',
-    s.rows.length === 5 && same(s.rows.slice(0, 4), EXPECTED_ROWS), JSON.stringify(s.rows));
+    s.rows.length === 4 && same(s.rows, EXPECTED_ROWS), JSON.stringify(s.rows));
   check('popup: a possibly-past role is not shown as a prospect (it is never exported)',
-    s.rows.slice(0, 4).every(r => r[0] !== 'Old'), JSON.stringify(s.rows.map(r => r[0])));
-  check('popup: the review row still has exactly 10 cells and explains itself',
-    s.rows.length === 5 && s.rows[4].length === 10 && /No matching LinkedIn profiles/.test(s.rows[4][2]), JSON.stringify(s.rows[4]));
+    s.rows.every(r => r[0] !== 'Old'), JSON.stringify(s.rows.map(r => r[0])));
+  check('popup: a company with no accepted person writes no row and no notice row (the grid is data only)',
+    s.rows.length === 4 && !s.rows.some(r => r.some(v => /Empty Co/.test(v))), JSON.stringify(s.rows.map(r => r[4])));
   check('popup: no TSV or full-field export button exists anywhere',
-    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(', '));
+    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(','));
   const unbound = await unboundButtons(popup);
   check('popup: every button on the page has its handler connected', unbound.length === 0, unbound.join(', '));
+  await checkLinkedinColumn('popup', popup);
   await popup.shot(join(qaDir, 'e2e-popup.png'));
   await popup.eval("document.getElementById('cardResults').scrollIntoView({ block: 'start' })");
   await sleep(250);
@@ -517,6 +769,79 @@ try {
     afterFix.active === 'all' && afterFix.stillWarned === false, JSON.stringify(afterFix));
   await popup.eval(closePanel);
 
+  // ---- the designation list: pick a role, and the table and the CSV follow ----
+  // Old Hand ("Former CEO") is a possibly-past role, so the list never offers CEO.
+  const list = await popup.eval(roleList);
+  const roleEntries = [
+    'All designations (4)',
+    'C-level: Any C-level (1) | CTO (1)',
+    'Leadership: Managing Director (1) | Vice President (1) | Head of a function (1)'
+  ];
+  check('popup: the designation list offers exactly the roles on screen, grouped and counted',
+    !!list && same(list.entries, roleEntries), JSON.stringify(list));
+  check('popup: the list is named for assistive technology', !!list && list.ariaLabel === 'Filter by designation', JSON.stringify(list));
+  check('popup: choosing "CTO" takes', await popup.eval(pickRole('resRole', 'cto')));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: with "CTO" chosen the table holds only the CTO', s.rows.length === 1 && s.rows[0][0] === 'Jane', JSON.stringify(s.rows));
+  const lit = await popup.eval(roleList);
+  check('popup: the list shows the chosen role as on', lit.chosen === 'cto' && lit.lit === true, JSON.stringify(lit));
+  await popup.eval("document.getElementById('cardResults').scrollIntoView({ block: 'start' })");
+  await sleep(250);
+  await popup.shot(join(qaDir, 'e2e-popup-role.png'));
+  await popup.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await popup.eval('window.__t');
+  check('popup: with "CTO" chosen, Download CSV writes one file', t.downloads.length === 3, JSON.stringify(t.filenames));
+  if (t.downloads[2]) await verifyCsv('popup download with the CTO designation', t.downloads[2], [EXPECTED_ROWS[0]]);
+  await popup.eval(click('btnTroubleshootTop'));
+  await sleep(900);
+  const roleFinding = await popup.eval(findingText('filter'));
+  check('popup: with a designation chosen, Troubleshoot names it in the explanation of the smaller CSV',
+    !!roleFinding && /the designation "CTO"/.test(roleFinding.text) && /contain 1 of 4 people/.test(roleFinding.text) &&
+    roleFinding.fix === 'reset-filters', JSON.stringify(roleFinding));
+  await popup.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="filter"] [data-fix]'); if (b) b.click(); return true; })()`);
+  await sleep(1300); // the panel checks again by itself after a fix
+  const afterRoleFix = await popup.eval(roleList);
+  s = await popup.eval(tableState);
+  check('popup: "Show everything again" clears the designation too, and the four people are back',
+    afterRoleFix.chosen === '' && afterRoleFix.lit === false && s.rows.length === 4, JSON.stringify(afterRoleFix) + ' rows ' + s.rows.length);
+  await popup.eval(closePanel);
+
+  // The search box finds a role however the title spells it.
+  await popup.eval(typeSearch('resSearch', 'vice president'));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: typing "vice president" finds "VP of Engineering", which has none of those letters',
+    s.rows.length === 1 && s.rows[0][0] === 'José', JSON.stringify(s.rows));
+  await popup.eval(typeSearch('resSearch', 'nobodybythisname'));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: a search that matches nobody is said in the table, not left blank',
+    s.rows.length === 1 && s.rows[0].length === 1 && /^Nobody matches the search "nobodybythisname"\. To see more, clear the search box\.$/.test(s.rows[0][0]),
+    JSON.stringify(s.rows));
+  await popup.eval(typeSearch('resSearch', ''));
+
+  // A chip and a designation combine; when they leave nobody, both are named.
+  await popup.eval(pickRole('resRole', 'c-level'));
+  await popup.eval(pickFilter('Product'));
+  await sleep(250);
+  s = await popup.eval(tableState);
+  check('popup: a chip and a designation combine, and an empty table names both',
+    s.rows.length === 1 && s.rows[0].length === 1 &&
+    /^Nobody matches "Product" and the designation "Any C-level"\. To see more, choose "All" or choose "All designations"\./.test(s.rows[0][0]),
+    JSON.stringify(s.rows));
+  // "Needs review" lists companies and a designation lists people: choosing it lets the designation go.
+  await popup.eval(pickFilter('review'));
+  await sleep(250);
+  const reviewView = await popup.eval(`(() => ({ role: (document.getElementById('resRole') || {}).value,
+    rows: [...document.querySelectorAll('.res-table tbody tr')].map(tr => tr.textContent.replace(/\\s+/g, ' ').trim()) }))()`);
+  check('popup: the "Needs review" view lets the designation go, and says how many companies need a review',
+    reviewView.role === '' && reviewView.rows.length === 1 && /^1 company needs a review before anyone can be exported/.test(reviewView.rows[0]),
+    JSON.stringify(reviewView));
+  await popup.eval(pickFilter('all'));
+  await sleep(250);
+
   // ---- when nothing can be exported: no file, and the reason on screen ----
   const stuckJob = JSON.parse(JSON.stringify(SEED_JOB));
   for (const c of stuckJob.results) for (const p of c.people || []) p.currentEmployer = 'review-past';
@@ -552,11 +877,12 @@ try {
   check('results: no error banner is showing', !s.guard, s.guard);
   check('results: table header is exactly the 10-column contract', same(s.headers, CONTRACT), JSON.stringify(s.headers));
   check('results: every on-screen person row reads exactly like its CSV row',
-    s.rows.length === 5 && same(s.rows.slice(0, 4), EXPECTED_ROWS), JSON.stringify(s.rows));
+    s.rows.length === 4 && same(s.rows, EXPECTED_ROWS), JSON.stringify(s.rows));
   check('results: no TSV or full-field export button exists anywhere',
-    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(', '));
+    !s.exportButtons.some(isExtraFormatButton), s.exportButtons.join(','));
   const resultsUnbound = await unboundButtons(results);
   check('results: every button on the page has its handler connected', resultsUnbound.length === 0, resultsUnbound.join(', '));
+  await checkLinkedinColumn('results', results);
   await results.shot(join(qaDir, 'e2e-results.png'));
 
   await results.eval(HOOKS);
@@ -581,8 +907,253 @@ try {
     !!resultsPanel && /Everything checks out/.test(resultsPanel.headline) && resultsPanel.findings.includes('export:ok'),
     JSON.stringify(resultsPanel));
   await results.eval(closePanel);
+
+  // ---- the designation list on this page: the same list, the same rule ----
+  const rlist = await results.eval(roleList);
+  check('results: the designation list is the same as the popup\'s, for the same people',
+    !!rlist && same(rlist.entries, roleEntries), JSON.stringify(rlist));
+  check('results: choosing "Head of a function" takes', await results.eval(pickRole('resRole', 'head')));
+  await sleep(300);
+  s = await results.eval(tableState);
+  check('results: with "Head of a function" chosen the table holds only Bad Link',
+    s.rows.length === 1 && s.rows[0][0] === 'Bad', JSON.stringify(s.rows));
+  await results.shot(join(qaDir, 'e2e-results-role.png'));
+  await results.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await results.eval('window.__t');
+  check('results: with the designation chosen, Download CSV writes only that person',
+    t.downloads.length === 2 && same(parseCsv(t.downloads[1]).slice(1), [EXPECTED_ROWS[2]]), JSON.stringify(t.filenames));
+  await results.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const rFinding = await results.eval(findingText('filter'));
+  check('results: Troubleshoot names the designation and offers to show everything again',
+    !!rFinding && /the designation "Head of a function"/.test(rFinding.text) && rFinding.fix === 'reset-filters',
+    JSON.stringify(rFinding));
+  await results.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="filter"] [data-fix]'); if (b) b.click(); return true; })()`);
+  await sleep(1300); // the panel checks again by itself after a fix
+  const rAfter = await results.eval(roleList);
+  s = await results.eval(tableState);
+  check('results: "Show everything again" clears the designation, and the four people are back',
+    rAfter.chosen === '' && rAfter.lit === false && s.rows.length === 4, JSON.stringify(rAfter) + ' rows ' + s.rows.length);
+  await results.eval(closePanel);
+
+  // ---- the lookup control follows the job in storage, without a reload ----
+  // Someone not searched for yet: the control appears and states what a press does.
+  const openJob = JSON.parse(JSON.stringify(SEED_JOB));
+  delete openJob.results[1].people[0].resolveState;      // Nilesh D Gupta
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: { ...openJob, updatedAt: 50 } }) + ')');
+  await results.reload();
+  await sleep(400);
+  let control = await results.eval(findMissingState);
+  check('results: "Find missing LinkedIn URLs" appears for a person not searched yet, and states the cap, the pacing and the Bing stop',
+    control.button === true && control.disabled === false &&
+    /2 people have no LinkedIn URL; 1 of them has not been searched for yet\. Looks this person up on Bing/.test(control.note) &&
+    /up to 6 per company per press/.test(control.note) &&
+    /about 2 seconds apart/.test(control.note) &&
+    /stops if Bing asks for a human check/.test(control.note), JSON.stringify(control));
+  await results.shot(join(qaDir, 'e2e-results-find-missing.png'));
+
+  // A lookup in flight: the button is not offered again and the line shows progress.
+  const busyJob = JSON.parse(JSON.stringify(openJob));
+  busyJob.finding = { total: 1, done: 0 };
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: { ...busyJob, updatedAt: 60 } }) + ')');
+  await results.reload();
+  await sleep(400);
+  control = await results.eval(findMissingState);
+  check('results: while a lookup runs the control is not offered again and the line shows its progress',
+    control.button === false && /Looking up LinkedIn profiles — 0 of 1/.test(control.note), JSON.stringify(control));
+  // The worker reports through storage; the open page follows it by itself.
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: { ...SEED_JOB, updatedAt: 70 } }) + ')');
+  await waitFor(async () => /2 people have no LinkedIn URL/.test((await results.eval(findMissingState)).note), 6000,
+    'the page to follow the end of the lookup');
+  control = await results.eval(findMissingState);
+  check('results: when the lookup ends the open page follows storage by itself',
+    control.button === false && /2 people have no LinkedIn URL/.test(control.note), JSON.stringify(control));
+
   check('results: no uncaught page errors', results.errors.length === 0, results.errors.join('\n'));
   await results.close();
+
+  // ------------------------------------------------- profile search key ----
+  // The lookup through a saved key, in the real browser: the real button, the
+  // real service worker and its real fetch(). Only the search API's answer on
+  // the network is substituted, in Serper's documented shape.
+  console.log('\n[profile search key]');
+  const api = await standInForSearchApi(extId, serperBody);
+  const keyPage = await openPage('results.html', 1400, 900);
+  await keyPage.go('chrome-extension://' + extId + '/results.html');
+  await keyPage.eval('chrome.storage.local.set(' + JSON.stringify({ settings: keySettings('e2e-key'), job: KEY_JOB }) + ')');
+  await keyPage.reload();
+  await sleep(400);
+  // Wake the worker, then stand in for the API it will call.
+  await keyPage.eval('chrome.runtime.sendMessage({ type: "ping" }).then(() => true)');
+  await sleep(300);
+  await api.attach();
+
+  const keyControl = await keyPage.eval(findMissingState);
+  check('key: "Find missing LinkedIn URLs" is offered for two people not searched yet',
+    keyControl.button === true && /2 people have no LinkedIn URL yet\./.test(keyControl.note) &&
+    /up through Serper — up to 6 per company per press/.test(keyControl.note), JSON.stringify(keyControl));
+  const bingTabsBefore = await keyPage.eval('chrome.tabs.query({ url: "https://www.bing.com/*" }).then(t => t.length)');
+  await keyPage.eval(click('btnFindMissing'));
+  let looked = '';
+  try {
+    looked = await waitFor(async () => {
+      const state = await keyPage.eval(personState('Arun'));
+      return state && state.resolveState ? state : '';
+    }, 25000, 'the lookup through the key');
+  } catch (e) {
+    // Say where it stopped, so a failure here is a finding and not a guess.
+    const jobNow = await keyPage.eval('chrome.storage.local.get("job").then(v => v.job)');
+    const tabsNow = await keyPage.eval('chrome.tabs.query({}).then(t => t.map(x => String(x.url || "").slice(0, 90)))');
+    check('key: the lookup through the key finished', false, e.message +
+      '\nAPI calls: ' + JSON.stringify(api.calls.map(c => [c.method, c.url, c.body])) +
+      '\nAPI errors: ' + JSON.stringify(api.errors) +
+      '\njob: ' + JSON.stringify({ finding: jobNow.finding, attention: jobNow.attention, searchKeyError: jobNow.searchKeyError,
+        people: (jobNow.results[0].people || []).map(p => [p.name, p.resolveState, p.url]) }) +
+      '\ntabs: ' + JSON.stringify(tabsNow));
+    await keyPage.close();
+    throw e;
+  }
+  await sleep(600);
+
+  check('key: the worker asked the search API itself, once per query, with the saved key in a header',
+    api.calls.length === 3 &&
+    api.calls.every(c => c.url === 'https://google.serper.dev/search' && c.method === 'POST' &&
+      Object.entries(c.headers).some(([k, v]) => k.toLowerCase() === 'x-api-key' && v === 'e2e-key')) &&
+    same(api.calls.map(c => c.body.q), [
+      'site:linkedin.com/in "Rhea Malhotra"', 'site:linkedin.com/in "Arun Nair"',
+      'site:linkedin.com/in "Arun Nair" Meridian Industries'
+    ]),
+    JSON.stringify(api.calls.map(c => [c.method, c.url, c.body])));
+  const bingTabsAfter = await keyPage.eval('chrome.tabs.query({ url: "https://www.bing.com/*" }).then(t => t.length)');
+  check('key: Bing was not asked — no search tab was opened for the lookup', bingTabsAfter === bingTabsBefore,
+    bingTabsBefore + ' → ' + bingTabsAfter + ' Bing tabs');
+  const rhea = await keyPage.eval(personState('Rhea'));
+  check('key: the worker kept the profile that names this person at this company, not the same-name stranger',
+    same([rhea.url, rhea.resolveState, rhea.foundBy, rhea.searchedBy],
+      [RHEA_PROFILE, 'auto', 'serper', 'serper']), JSON.stringify(rhea));
+  check('key: an honest empty answer is kept as that, from the index that gave it',
+    same([looked.url, looked.resolveState, looked.searchedBy], ['', 'empty', 'serper']), JSON.stringify(looked));
+
+  const cells = await keyPage.eval(linkedinCells);
+  const byName = Object.fromEntries(cells.map(c => [c.name, c]));
+  const rheaCell = byName['Rhea Malhotra'];
+  check('key: the cell holds that address as a real link, and its tooltip says where it came from',
+    !!rheaCell && rheaCell.hasLink && rheaCell.href === RHEA_PROFILE && rheaCell.text === RHEA_PROFILE &&
+    (await keyPage.eval(linkedinLinkTitle('Rhea'))) === 'Found by a profile search through Serper', JSON.stringify(rheaCell));
+  const arunCell = byName['Arun Nair'];
+  check('key: the person not in that index stays an empty cell whose tooltip names the index that was asked',
+    !!arunCell && !arunCell.hasLink && arunCell.text === '' &&
+    /Searched for this name through Serper: Serper has no results for it at all/.test(arunCell.title), JSON.stringify(arunCell));
+  const after = await keyPage.eval(tableState);
+  check('key: the toast reports the real outcome of the press', /Looked up 2 people: found 1 profile\./.test(after.toast), after.toast);
+  await keyPage.shot(join(qaDir, 'e2e-key-results.png'));
+
+  await keyPage.eval(HOOKS);
+  await keyPage.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await keyPage.eval('window.__t');
+  if (t.downloads[0]) {
+    const table = parseCsv(t.downloads[0]);
+    const rowOf = (first) => table.slice(1).find(r => r[0] === first);
+    check('key: the CSV holds exactly the address on screen, and an empty last cell for the person not found',
+      same(table[0], CONTRACT) && table.slice(1).length === 2 && rowOf('Rhea')[9] === RHEA_PROFILE && rowOf('Arun')[9] === '',
+      JSON.stringify(table.slice(1)));
+  } else check('key: Download CSV produces a file', false, 'no download');
+
+  // Troubleshoot knows the key is there and working.
+  await keyPage.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const keyDiag = await keyPage.eval(troubleState);
+  const keyFinding = await keyPage.eval(findingText('setting-search'));
+  check('key: Troubleshoot notes the saved, working key and no longer suggests one',
+    !!keyDiag && keyDiag.findings.includes('setting-search:info') && !!keyFinding &&
+    /Profile search: Serper \(key saved\)/.test(keyFinding.text) && keyFinding.fix === null,
+    JSON.stringify(keyDiag) + ' ' + JSON.stringify(keyFinding));
+  await keyPage.eval(closePanel);
+  check('key: no uncaught page errors', keyPage.errors.length === 0, keyPage.errors.join('\n'));
+  await keyPage.close();
+
+  // ---- the real Settings: the key's row, the provider, and "Test profile search"
+  const keyPopup = await openPage('popup.html', 470, 760);
+  await keyPopup.go('chrome-extension://' + extId + '/popup.html');
+  await sleep(400);
+  await keyPopup.eval(click('btnSettings'));
+  await sleep(300);
+  const vault = await keyPopup.eval(`(() => ({
+    provider: document.getElementById('setSearchProvider').value,
+    serperKey: document.getElementById('setKeySerper').value,
+    serperStatus: document.getElementById('keyStatusSerper').textContent,
+    braveStatus: document.getElementById('keyStatusBrave').textContent,
+    open: !document.getElementById('settingsModal').classList.contains('hidden')
+  }))()`);
+  check('key: Settings holds the Serper key in its own vault row, with its status, used for the chosen provider',
+    vault && vault.open && same([vault.provider, vault.serperKey, vault.serperStatus, vault.braveStatus],
+      ['serper', 'e2e-key', 'saved · no expiry', 'not saved']), JSON.stringify(vault));
+  const keyPopupUnbound = await unboundButtons(keyPopup);
+  check('key: every button in Settings has its handler connected, the new Test button included',
+    keyPopupUnbound.length === 0, keyPopupUnbound.join(', '));
+
+  await keyPopup.eval('chrome.runtime.sendMessage({ type: "ping" }).then(() => true)');
+  await sleep(300);
+  await api.attach();
+  const testLine = () => keyPopup.eval("document.getElementById('searchTestResult').textContent");
+  await keyPopup.eval(click('btnTestSearch'));
+  const tested = await waitFor(async () => (/^[✓✗]/.test(await testLine()) ? (await testLine()) : ''), 15000, 'the test of the key');
+  check('key: "Test profile search" sends one real query and reports that the key answers',
+    tested === '✓ OK — Serper returned 1 LinkedIn profile for site:linkedin.com/in "Satya Nadella"' &&
+    api.calls[api.calls.length - 1].body.q === 'site:linkedin.com/in "Satya Nadella"', tested);
+  // A picture of the new section, for the README and for a quick look.
+  await keyPopup.eval("document.getElementById('profileSearchHead').scrollIntoView({ block: 'start' })");
+  await sleep(300);
+  await keyPopup.eval("(() => { const el = document.getElementById('searchTestResult'); el.className = 'test-result'; el.textContent = ''; return true; })()");
+  await keyPopup.shot(join(qaDir, 'e2e-key-settings-search.png'));
+  await keyPopup.eval("document.getElementById('setKeySerper').scrollIntoView({ block: 'center' })");
+  await sleep(300);
+  await keyPopup.shot(join(qaDir, 'e2e-key-settings-keys.png'));
+
+  // The same button reports a key the service does not accept.
+  api.status = 403;
+  await keyPopup.eval(click('btnTestSearch'));
+  const rejected = await waitFor(async () => (/^✗/.test(await testLine()) ? (await testLine()) : ''), 15000, 'the rejected key');
+  check('key: a key the service does not accept is reported as exactly that',
+    rejected === '✗ Serper did not accept the key. Check it in Settings.', rejected);
+  api.status = 200;
+
+  // Troubleshoot's "Open Settings" lands on the profile search section, from the results page.
+  await keyPopup.eval('chrome.storage.local.set(' + JSON.stringify({ settings: keySettings('') }) + ')');
+  await keyPopup.close();
+  const noKeyPage = await openPage('results.html', 1400, 900);
+  await noKeyPage.go('chrome-extension://' + extId + '/results.html');
+  await noKeyPage.eval('chrome.storage.local.set(' + JSON.stringify({ job: KEY_JOB }) + ')');
+  await noKeyPage.reload();
+  await sleep(400);
+  await noKeyPage.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const noKeyDiag = await noKeyPage.eval(troubleState);
+  check('key: with no key saved and people without an address, Troubleshoot says the lookup depends on Bing alone and offers Settings',
+    !!noKeyDiag && noKeyDiag.findings.includes('setting-search:info') && noKeyDiag.fixes.includes('open-settings'),
+    JSON.stringify(noKeyDiag));
+  await noKeyPage.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="setting-search"] [data-fix]'); if (b) b.click(); return !!b; })()`);
+  const settingsTab = await waitFor(async () => {
+    const { targetInfos } = await browser.send('Target.getTargets');
+    const hit = targetInfos.find(tg => tg.type === 'page' && tg.url.endsWith('/popup.html#search'));
+    return hit ? hit : '';
+  }, 8000, 'the Settings page to open');
+  check('key: the "Open Settings" fix opens the popup at its hash for the profile search', !!settingsTab, 'no popup.html#search page appeared');
+  if (settingsTab) {
+    const { sessionId: sid } = await browser.send('Target.attachToTarget', { targetId: settingsTab.targetId, flatten: true });
+    const opened = await waitFor(async () => {
+      const r = await browser.send('Runtime.evaluate', { returnByValue: true, expression:
+        "(() => { const m = document.getElementById('settingsModal'); return m && !m.classList.contains('hidden') ? " +
+        "{ vault: document.getElementById('keyVault').open, provider: document.getElementById('setSearchProvider').value } : ''; })()" }, sid);
+      return r && r.result && r.result.value;
+    }, 8000, 'Settings to open at the profile search');
+    check('key: that page has Settings open, the key vault unfolded and the profile search chosen',
+      !!opened && opened.vault === true && opened.provider === 'serper', JSON.stringify(opened));
+    await browser.send('Target.closeTarget', { targetId: settingsTab.targetId });
+  }
+  await noKeyPage.close();
 
   // ---------------------------------------------------------- side panel ----
   console.log('\n[side panel]');
@@ -617,6 +1188,46 @@ try {
     JSON.stringify(t) + '\ntoast: ' + (await panel.eval('document.getElementById("toast").textContent')));
   if (t.downloads[0]) await verifyCsv('side panel download', t.downloads[0], EXPECTED_WORKSPACE_ROWS);
 
+  // ---- the designation list in the workspace: rows on screen, and the CSV, follow it ----
+  const plist = await panel.eval(roleList);
+  check('side panel: the designation list offers the roles in the workspace rows',
+    !!plist && same(plist.entries, ['All designations (2)', 'C-level: Any C-level (1) | CTO (1)', 'Leadership: Head of a function (1)']),
+    JSON.stringify(plist));
+  check('side panel: choosing "CTO" takes', await panel.eval(pickRole('role', 'cto')));
+  await sleep(300);
+  const prows = await panel.eval(`(() => ({ names: [...document.querySelectorAll('tbody tr')].map(tr => tr.children[0].textContent.trim()),
+    lit: document.getElementById('role').classList.contains('on') }))()`);
+  check('side panel: with "CTO" chosen only Asha Shah is on screen, and the list is lit',
+    same(prows, { names: ['Asha'], lit: true }), JSON.stringify(prows));
+  await panel.shot(join(qaDir, 'e2e-sidepanel-role.png'));
+  await panel.eval(click('btnCsv'));
+  await sleep(400);
+  t = await panel.eval('window.__t');
+  check('side panel: the CSV follows the designation',
+    t.downloads.length === 2 && same(parseCsv(t.downloads[1]).slice(1), [EXPECTED_WORKSPACE_ROWS[0]]), JSON.stringify(t.filenames));
+  // Together with the filter box it can leave nobody; that is said, with the way back.
+  await panel.eval(typeSearch('search', 'lupin'));
+  await sleep(300);
+  const pnone = await panel.eval(`(() => { const e = document.getElementById('empty');
+    return { rows: document.querySelectorAll('tbody tr').length, shown: e.style.display !== 'none',
+      text: e.textContent.replace(/\\s+/g, ' ').trim() }; })()`);
+  check('side panel: when the designation and the filter box leave nobody, it says so and how to get back',
+    pnone.rows === 0 && pnone.shown && /Choose "All designations" and clear the filter box to see all 2 rows\./.test(pnone.text),
+    JSON.stringify(pnone));
+  await panel.eval(click('btnTroubleshoot'));
+  await sleep(900);
+  const pFinding = await panel.eval(findingText('filter'));
+  check('side panel: Troubleshoot names the filter box and the designation',
+    !!pFinding && /the search "lupin" and the designation "CTO"/.test(pFinding.text) && pFinding.fix === 'reset-filters',
+    JSON.stringify(pFinding));
+  await panel.eval(`(() => { const b = document.querySelector('#ls-troubleshoot [data-finding="filter"] [data-fix]'); if (b) b.click(); return true; })()`);
+  await sleep(1300); // the panel checks again by itself after a fix
+  const pAfter = await panel.eval(`(() => ({ rows: document.querySelectorAll('tbody tr').length,
+    chosen: document.getElementById('role').value, q: document.getElementById('search').value }))()`);
+  check('side panel: "Show everything again" clears the designation and the filter box',
+    same(pAfter, { rows: 2, chosen: '', q: '' }), JSON.stringify(pAfter));
+  await panel.eval(closePanel);
+
   // Deleting a row must still work now that there is no actions column.
   await panel.eval(`(() => { const b = document.querySelector('tbody tr .rowdel'); if (!b) return false; b.click(); return true; })()`);
   await sleep(300);
@@ -632,6 +1243,103 @@ try {
     !!panelDiag && panelDiag.findings.includes('export:ok'), JSON.stringify(panelDiag));
   check('side panel: no uncaught page errors', panel.errors.length === 0, panel.errors.join('\n'));
   await panel.close();
+
+  // ------------------------------------------------------- README pictures ----
+  // The real pages with the fictional job, for README. Off unless asked for:
+  //   $env:E2E_SHOTS=1; powershell -ExecutionPolicy Bypass -File tools\e2e.ps1
+  if (process.env.E2E_SHOTS) {
+    console.log('\n[README pictures]');
+    const screens = join(import.meta.dirname, '..', 'assets', 'screens');
+    mkdirSync(screens, { recursive: true });
+    const JPEG = { format: 'jpeg', quality: 90 };
+    const written = [];
+    const picture = async (page, name) => {
+      const file = join(screens, name + '.jpg');
+      await page.shot(file, JPEG);
+      written.push(name + '.jpg  ' + Math.round(statSync(file).size / 1024) + ' KB');
+    };
+    // A capture without the scrollbar, which the picture's edge would cut.
+    const hideScrollbars = (page, extra = '') => page.eval(`(() => {
+      const s = document.createElement('style');
+      s.textContent = '::-webkit-scrollbar{display:none!important}*{scrollbar-width:none!important}' + ${JSON.stringify(extra)};
+      document.head.appendChild(s); return true; })()`);
+    const settle = async (page, ms = 1000) => { await sleep(ms); await page.eval('document.fonts.ready.then(() => true)'); await sleep(200); };
+
+    // The popup is as tall as its content in the picture, so the Start button is whole.
+    const popupPage = await openPage('popup.html', 470, 664, 2);
+    await popupPage.go('chrome-extension://' + extId + '/popup.html');
+    await popupPage.eval('chrome.storage.local.clear().then(() => chrome.storage.local.set(' + JSON.stringify({ job: DEMO_JOB }) + '))');
+    await popupPage.reload();
+    await hideScrollbars(popupPage, 'body{max-height:none!important;overflow:hidden!important}');
+    await settle(popupPage);
+    await popupPage.eval(`(() => { const ta = document.getElementById('companyInput');
+      ta.value = ${JSON.stringify('https://www.linkedin.com/company/acme-corp/\nmeridian industries\nnorthwindlabs.io')};
+      ta.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await settle(popupPage, 400);
+    await picture(popupPage, 'popup');
+    await popupPage.close();
+
+    const popupResultsPage = await openPage('popup.html', 470, 600, 2);
+    await popupResultsPage.go('chrome-extension://' + extId + '/popup.html');
+    await hideScrollbars(popupResultsPage);
+    await settle(popupResultsPage, 700);
+    await popupResultsPage.eval("document.getElementById('cardResults').scrollIntoView({ block: 'start' })");
+    await settle(popupResultsPage, 500);
+    await picture(popupResultsPage, 'popup-results');
+    await popupResultsPage.close();
+
+    const resultsPage = await openPage('results.html', 1280, 940, 2);
+    await resultsPage.go('chrome-extension://' + extId + '/results.html');
+    await hideScrollbars(resultsPage);
+    await settle(resultsPage);
+    // What is below the card is empty page: both pictures are cut to the card.
+    const cardClip = () => resultsPage.eval(`(() => {
+      const c = document.querySelector('.results-main .card').getBoundingClientRect();
+      return { x: 0, y: 0, width: 1280, height: Math.ceil(c.bottom + 24), scale: 1 };
+    })()`);
+    const cardPicture = async (name) => {
+      const file = join(screens, name + '.jpg');
+      await resultsPage.shot(file, { ...JPEG, clip: await cardClip() });
+      written.push(name + '.jpg  ' + Math.round(statSync(file).size / 1024) + ' KB');
+    };
+    await cardPicture('results');
+    await resultsPage.eval(pickRole('resRole', 'cto'));
+    await settle(resultsPage, 500);
+    await cardPicture('results-cto');
+    await resultsPage.eval(pickRole('resRole', ''));
+    await resultsPage.eval(click('btnTroubleshoot'));
+    await settle(resultsPage, 1300);
+    await picture(resultsPage, 'troubleshoot');
+    await resultsPage.close();
+
+    // The profile-search section of Settings, cut to the section.
+    const settingsPage = await openPage('popup.html', 470, 760, 2);
+    await settingsPage.go('chrome-extension://' + extId + '/popup.html#search');
+    await hideScrollbars(settingsPage);
+    await settle(settingsPage, 1300);
+    const section = await settingsPage.eval(`(() => {
+      const head = document.getElementById('profileSearchHead').getBoundingClientRect();
+      const test = document.getElementById('btnTestSearch').getBoundingClientRect();
+      return { x: 0, y: Math.max(0, Math.floor(head.top) - 22), width: 470, height: Math.ceil(test.bottom - head.top + 30), scale: 1 };
+    })()`);
+    const settingsFile = join(screens, 'settings-search.jpg');
+    await settingsPage.shot(settingsFile, { ...JPEG, clip: section });
+    written.push('settings-search.jpg  ' + Math.round(statSync(settingsFile).size / 1024) + ' KB');
+    await settingsPage.close();
+
+    // Ten fixed columns, 1216 px of table: the picture has to be that wide.
+    const workspacePage = await openPage('sidepanel.html', 1260, 470, 2);
+    await workspacePage.go('chrome-extension://' + extId + '/sidepanel.html');
+    await workspacePage.eval('chrome.storage.local.set(' + JSON.stringify({ 'workspace.rows': DEMO_ROWS }) + ')');
+    await workspacePage.reload();
+    await hideScrollbars(workspacePage);
+    await settle(workspacePage);
+    await picture(workspacePage, 'workspace');
+    await workspacePage.close();
+
+    for (const line of written) console.log('  ' + line);
+    check('README pictures were written', written.length === 7, written.join('; '));
+  }
 } catch (e) {
   check('the run completed without a harness error', false, e && e.message);
 } finally {

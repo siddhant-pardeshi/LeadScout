@@ -8,13 +8,14 @@ import {
   looseResolveMatch, roleCurrency, matchHunterEmail, cell, exportCell, nameEvidence,
   officialLeadershipCandidate, inferWebsiteFromSerp, officialPageCandidate, classifyOutcome,
   domainMatchesCompany, websiteCandidates, companyFactsFromPage, resolveTargets, countryFromSerp,
-  linkedinUrlForExport
+  linkedinUrlForExport, isLinkedInProfile, findMissingView, findMissingNote, findMissingOutcome,
+  blankProfileReason, foundByLabel, lookupSummaryText, lookupTitleText
 } from '../lib/parse.js';
 import {
   RECORD_FIELDS, RESOLVE_STATUS, emptyRecord, normalizeRecord, recordKey, mergeRecords,
   recordRow, recordsToCSV, linkedinSearchQuery, verifySearchUrl,
   needsResolution, parseSelectionText, isBlankRecord,
-  linkedinSearchQueries, pickProfileResult, companyToken
+  linkedinSearchQueries, pickProfileResult, companyToken, resultMentionsName, unprovenProfile
 } from '../lib/records.js';
 import { diagnose, reportText, readCsv, headline } from '../lib/diagnose.js';
 import { classifyDesignation, seniorityBonus } from '../lib/rank.js';
@@ -24,11 +25,24 @@ import {
   KEY_PROVIDERS, emptyKeyMeta, normalizeKeyMeta, isDateStr, localDateStr,
   daysLeft, keyStatus, fmtDate, maskKey
 } from '../lib/keys.js';
+import {
+  SEARCH_PROVIDERS, SEARCH_TEST_QUERY, activeSearchProvider, searchRequest,
+  readSearchAnswer, searchTestOutcome
+} from '../lib/search.js';
+import {
+  designationRoles, roleOptions, roleLabel, roleForSearch, hasRole, rowMatches,
+  filterName, noMatchNote
+} from '../lib/designations.js';
+import { fillRoleSelect } from '../lib/role-select.js';
 
 let passed = 0, failed = 0;
 function T(name, fn) {
   try { fn(); passed++; console.log('  ok  ' + name); }
   catch (e) { failed++; console.log('FAIL  ' + name + '  → ' + e.message); }
+}
+async function TA(name, fn) {
+  try { await fn(); passed++; console.log('  ok  ' + name); }
+  catch (e) { failed++; console.log('FAIL  ' + name + '  → ' + (e && e.message)); }
 }
 
 const CRM_EXPORT_CONTRACT = [
@@ -1459,6 +1473,23 @@ T('diagnose: an active filter explains a smaller CSV and offers to clear it', ()
   assert.equal(diagnose(f).level, 'warn');
 });
 
+T('diagnose: a designation filter is named in the explanation of a smaller CSV', () => {
+  const other = company('Lupin limited', [person('Nilesh Gupta', { designation: 'Managing Director' })]);
+  const f = withResults([acme(), other], { ui: { filter: 'all', search: '', role: 'CTO' } });
+  f.comps = [acme()]; // only Jane Doe, the CTO, is in view
+  const filter = findingOf(diagnose(f), 'filter');
+  assert.equal(filter.level, 'warn');
+  assert.equal(filter.fix, 'reset-filters');
+  assert.match(filter.detail, /Only the designation "CTO" is in view/);
+  assert.match(filter.detail, /contain 1 of 2 people/);
+  // With a chip and a search on as well, all three are named.
+  const three = withResults([acme(), other], { ui: { filter: 'C-Suite', search: 'acme', role: 'CTO' } });
+  assert.match(findingOf(diagnose(three), 'filter').detail, /"C-Suite", the search "acme" and the designation "CTO"/);
+  // The old wording is unchanged when only the search box is on.
+  const two = withResults([acme(), other], { ui: { filter: 'all', search: 'acme' } });
+  assert.match(findingOf(diagnose(two), 'filter').detail, /Only the search "acme" is in view/);
+});
+
 T('diagnose: people left out as possibly-past roles are named as a count', () => {
   const c = company('Acme Corp', [person('Jane Doe'), person('Old Hand', { currentEmployer: 'review-past' })]);
   const many = company('Zeta', [person('A B'), person('X Y', { currentEmployer: 'review-past' }), person('Q R', { currentEmployer: 'review-past' })]);
@@ -1510,11 +1541,30 @@ T('diagnose: a sparse LinkedIn column names the real cause', () => {
   const blocked = company('Acme Corp', [person('A B')], { discovery: { resolve: { attempts: 6, resolved: 1, state: 'blocked' } } });
   let f = findingOf(diagnose(withResults([blocked])), 'col-linkedin');
   assert.equal(f.level, 'warn');
-  assert.equal(f.fix, 'refresh-all');
+  // the results are on screen: the missing addresses are looked up, nothing is researched again
+  assert.equal(f.fix, 'find-missing');
   assert.match(f.detail, /stopped after 6 attempts \(1 profile\)/);
   const running = withResults([blocked]);
   running.job.paused = true;
   assert.equal(findingOf(diagnose(running), 'col-linkedin').fix, 'resume');
+  // A stop has a reason, and the finding says which one it was.
+  const stoppedBy = (reason) => withResults([company('Acme Corp', [person('A B')],
+    { discovery: { resolve: { attempts: 2, resolved: 0, state: 'blocked', reason } } })]);
+  f = findingOf(diagnose(stoppedBy('unrelated')), 'col-linkedin');
+  assert.match(f.title, /Bing is limiting searches from this network/);
+  assert.match(f.detail, /nothing to do with the names being searched[\s\S]*stopped after 2 attempts \(0 profiles\)/);
+  // Without a search key a second press cannot get past a network Bing is
+  // limiting, so the fix leads to the key instead.
+  assert.equal(f.fix, 'open-settings');
+  assert.match(f.detail, /A free profile search key makes the lookup independent of Bing/);
+  // With a key saved, the lookup is not stopped by Bing: the pass is simply run again.
+  assert.equal(findingOf(diagnose({ ...stoppedBy('unrelated'), settings: { ...facts().settings, searchKey: true } }), 'col-linkedin').fix,
+    'find-missing');
+  f = findingOf(diagnose(stoppedBy('error')), 'col-linkedin');
+  assert.match(f.title, /Bing could not be read/);
+  assert.match(f.detail, /Check that Bing opens in a tab/);
+  f = findingOf(diagnose(stoppedBy('consent')), 'col-linkedin');
+  assert.match(f.detail, /human check/, 'a consent screen reads like a check to the user');
 
   const searched = company('Acme Corp', [person('A B')], { discovery: { resolve: { attempts: 4, resolved: 0, state: 'ok' } } });
   f = findingOf(diagnose(withResults([searched])), 'col-linkedin');
@@ -1526,7 +1576,11 @@ T('diagnose: a sparse LinkedIn column names the real cause', () => {
 
   f = findingOf(diagnose(withResults([company('Acme Corp', [person('A B')])])), 'col-linkedin');
   assert.match(f.title, /No profile lookup has run yet/);
-  assert.equal(f.fix, 'refresh-all');
+  assert.equal(f.fix, 'find-missing');
+  assert.match(f.detail, /Find missing LinkedIn URLs/);
+  assert.match(f.detail, /up to 6 people per company per press/);
+  assert.match(f.detail, /about 2 seconds apart/);
+  assert.match(f.detail, /human check/);
 });
 
 T('diagnose: a sparse email column says whether Hunter.io is connected', () => {
@@ -1544,10 +1598,19 @@ T('diagnose: old results, a switched-off lookup and a blocked clipboard are flag
   assert.equal(stale.fix, 'refresh-all');
   assert.match(stale.title, /30 days old/);
 
+  // The lookup setting is off (the default). It is a warning only while an
+  // empty cell could still be filled; once everyone has been searched for it
+  // is a plain note, so a healthy run still reads "Everything checks out".
   const settings = { ...facts().settings, resolveProfiles: false };
   const off = findingOf(diagnose(withResults([acme()], { settings })), 'setting-resolve');
-  assert.equal(off.level, 'warn');
+  assert.equal(off.level, 'info');
   assert.equal(off.fix, 'enable-resolve');
+  const open = withResults([company('Acme Corp', [person('Jane Doe'), person('A B', { resolveState: 'no_match' })])], { settings });
+  const untried = findingOf(diagnose(open), 'setting-resolve');
+  assert.equal(untried.level, 'warn');
+  assert.match(untried.detail, /1 person has no LinkedIn address and has not been searched for yet/);
+  assert.equal(findingOf(diagnose(withResults([acme()], { settings })), 'col-linkedin'), null,
+    'a full LINKEDIN_URL column has no note of its own');
 
   const clip = findingOf(diagnose(withResults([acme()], { clipboardOk: false })), 'clipboard');
   assert.equal(clip.level, 'warn');
@@ -1581,6 +1644,1603 @@ T('diagnose: the report is plain text a person can paste', () => {
 T('readCsv: quoted commas, escaped quotes and the byte-order mark', () => {
   const table = readCsv('\uFEFFa,b,c\r\n"x, y","he said ""hi""",\r\nplain,2,3\n');
   assert.deepEqual(table, [['a', 'b', 'c'], ['x, y', 'he said "hi"', ''], ['plain', '2', '3']]);
+});
+
+// ---- LINKEDIN_URL: what the last cell may contain ----------------------------
+// The URL and result shapes below are the ones Bing, LinkedIn and company sites
+// really return (country hosts, numeric slug suffixes, same-name strangers,
+// /pub/dir/ listings, Bing's /ck/a redirect wrapper). Names and companies are
+// made up, so no real person's address is stored in this repository.
+
+const PROFILE = 'https://www.linkedin.com/in/rhea-malhotra-59446516/';
+
+T('LinkedIn URL rule: the grid, the CSV and the lookup share one strict rule', () => {
+  // Every observed form of one profile becomes the same value.
+  for (const v of [
+    PROFILE,
+    'https://in.linkedin.com/in/Rhea-Malhotra-59446516?trk=public_profile_browsemap',
+    'https://in.linkedin.com/in/rhea-malhotra-59446516/details/experience/',
+    'https://in.linkedin.com/in/rhea-malhotra-59446516/recent-activity/all/',
+    'https://linkedin.com/in/rhea-malhotra-59446516'
+  ]) {
+    assert.equal(linkedinUrlForExport(v), PROFILE, 'canonical: ' + v);
+    assert.equal(isLinkedInProfile(v), true, 'a profile: ' + v);
+    assert.equal(linkedinHandle(v), 'rhea-malhotra-59446516', 'one handle: ' + v);
+  }
+  // /pub/ is a person profile too, handled the same way as /in/.
+  const pub = 'https://www.linkedin.com/pub/devika-rao/';
+  assert.equal(linkedinUrlForExport('https://uk.linkedin.com/pub/Devika-Rao/?trk=x'), pub);
+  assert.equal(isLinkedInProfile(pub), true);
+  assert.equal(linkedinHandle(pub), 'pub:devika-rao');
+
+  // Everything else is not a person's profile and stays out of the cell.
+  const rejected = [
+    '', '   ', '/in/rhea-malhotra-59446516', 'rhea-malhotra-59446516', 'not a url',
+    'https://www.linkedin.com/', 'https://www.linkedin.com/in/', 'https://www.linkedin.com/in/x/',
+    'https://www.linkedin.com/company/meridian-industries-group/',
+    'https://www.linkedin.com/pub/dir/Rhea/Malhotra', 'https://www.linkedin.com/pub/dir/',
+    'https://www.linkedin.com/in/dir/rhea-malhotra', 'https://www.linkedin.com/pub/dir',
+    'https://www.linkedin.com/search/results/people/?keywords=rhea',
+    'https://www.linkedin.com/mynetwork/', 'https://www.linkedin.com/jobs/',
+    'https://www.linkedin.com/groups/', 'https://www.linkedin.com/school/meridian/',
+    'https://www.linkedin.com/pulse/why-we-build-meridian',
+    // the old numbered /pub/ address is not something LeadScout can confirm
+    'https://www.linkedin.com/pub/devika-rao/12/3ab/456',
+    // look-alike hosts
+    'https://notlinkedin.com/in/rhea-malhotra-59446516/',
+    'https://linkedin.com.meridian.example/in/rhea-malhotra-59446516/',
+    'https://meridian.example/linkedin.com/in/rhea-malhotra-59446516/',
+    // not a web address
+    'javascript:alert(1)', 'file:///in/rhea-malhotra-59446516/', 'ftp://linkedin.com/in/rhea-malhotra-59446516/'
+  ];
+  for (const bad of rejected) {
+    assert.equal(linkedinUrlForExport(bad), '', 'rejected by the export: ' + bad);
+    assert.equal(isLinkedInProfile(bad), false, 'rejected by discovery: ' + bad);
+    assert.equal(linkedinHandle(bad), null, 'no handle: ' + bad);
+  }
+});
+
+T('LinkedIn URL rule: a link is never built from a name, an email or a company address', () => {
+  const person = { name: 'Rhea Malhotra', email: 'rhea.malhotra@meridian.example' };
+  const company = { name: 'Meridian Industries', website: 'https://www.meridian.example', url: 'https://www.linkedin.com/company/meridian-industries-group/' };
+  const csv = buildCSV([{ ...company, people: [person] }]);
+  const row = readCsv(csv)[1];
+  assert.equal(row[9], '');
+  // nothing in the pipeline turns a person or a company into a profile address
+  for (const v of [
+    person.email.replace('@', '-'), 'www.meridian.example/in/rhea-malhotra',
+    company.website.replace('https://www.', '') + '/in/rhea-malhotra',
+    'meridian.example', 'rhea.malhotra', person.name.toLowerCase().replace(' ', '-')
+  ]) assert.equal(linkedinUrlForExport(v), '', 'not a profile: ' + v);
+});
+
+T('resolveTargets: looks up who still needs it, untried people first, and does not repeat a finished miss', () => {
+  const p = (name, extra) => ({ name, ...extra });
+  const people = [
+    p('Has Profile', { url: PROFILE }),                                                        // already has one
+    p('Company Link', { url: 'https://www.linkedin.com/company/meridian-industries-group/' }), // not a person profile
+    p('Searched, Missed', { resolveState: 'no_match' }),
+    p('No Results', { resolveState: 'empty' }),
+    p('No Name', { resolveState: 'no_name' }),
+    p('Stopped By Bing', { resolveState: 'captcha' }),
+    p('Unreadable', { resolveState: 'error' }),
+    p('Bing Off Day', { resolveState: 'unrelated' }),      // not a finished miss: worth another try
+    p('Not Looked Up', {}),
+    p('', {}),
+    null,
+    p('Not Looked Up', {})
+  ];
+  // Never looked up goes first; a retry follows in the table's own order.
+  assert.deepEqual(resolveTargets(people, 6).map(x => x.name),
+    ['Company Link', 'Not Looked Up', 'Stopped By Bing', 'Unreadable', 'Bing Off Day']);
+  assert.deepEqual(resolveTargets(people, 2).map(x => x.name), ['Company Link', 'Not Looked Up']);
+  assert.deepEqual(resolveTargets(people, 0), []);
+  // A pass Bing cut short leaves its two people retryable; the next press must
+  // reach the ones it never got to, not ask Bing the same two names again.
+  const eight = [p('Cut Short 1', { resolveState: 'unrelated' }), p('Cut Short 2', { resolveState: 'unrelated' }),
+    p('Untried 1'), p('Untried 2'), p('Untried 3'), p('Untried 4'), p('Untried 5'), p('Untried 6')];
+  assert.deepEqual(resolveTargets(eight, 6).map(x => x.name),
+    ['Untried 1', 'Untried 2', 'Untried 3', 'Untried 4', 'Untried 5', 'Untried 6']);
+  const later = eight.map(x => x.name.startsWith('Untried') ? { ...x, resolveState: 'no_match' } : x);
+  assert.deepEqual(resolveTargets(later, 6).map(x => x.name), ['Cut Short 1', 'Cut Short 2'], 'and they are retried once the others had their turn');
+  // the cap is clamped: a large setting never becomes "everyone"
+  const twelve = Array.from({ length: 12 }, (_, i) => p('Person ' + i, {}));
+  assert.equal(resolveTargets(twelve, 99).length, 10);
+});
+
+T('profile lookup: the query is for the person; a middle initial is retried without it', () => {
+  assert.deepEqual(linkedinSearchQueries({ firstName: 'Nilesh', lastName: 'D Gupta', company: 'Lupin Limited' }), [
+    'site:linkedin.com/in "Nilesh D Gupta"',
+    'site:linkedin.com/in "Nilesh Gupta"',
+    'site:linkedin.com/in "Nilesh D Gupta" Lupin Limited'
+  ]);
+  // no middle initial: unchanged
+  assert.deepEqual(linkedinSearchQueries({ firstName: 'Asha', lastName: 'Shah', company: 'Acme Corp' }), [
+    'site:linkedin.com/in "Asha Shah"',
+    'site:linkedin.com/in "Asha Shah" Acme Corp'
+  ]);
+});
+
+T('profile lookup: accepts the profile that names this person at this company, never a stranger', () => {
+  const at = (firstName, lastName, company) => ({ firstName, lastName, company });
+  const company = 'Meridian Industries';
+  const real = {
+    url: 'https://in.linkedin.com/in/rhea-malhotra-59446516',
+    title: 'Rhea Malhotra - Meridian Consumer Products Limited | LinkedIn',
+    snippet: 'With an investment of IDR 500 billion, this future-ready facility reflects our long-term commitment to …'
+  };
+  const stranger = {
+    url: 'https://in.linkedin.com/in/rhea-malhotra',
+    title: 'Rhea Malhotra - Executive Accountant at Harry Fashion LLP | LinkedIn',
+    snippet: 'Executive Accountant at Harry Fashion LLP · Aspiring Product Manager with 2+ years of experience …'
+  };
+  const listing = {
+    url: 'https://www.linkedin.com/pub/dir/Rhea/Malhotra',
+    title: '2 "Rhea Malhotra" profiles | LinkedIn',
+    snippet: 'View the profiles of professionals named "Rhea Malhotra" on LinkedIn.'
+  };
+  assert.equal(pickProfileResult([real, stranger, listing], at('Rhea', 'Malhotra', company)), PROFILE);
+  assert.equal(pickProfileResult([stranger, listing, real], at('Rhea', 'Malhotra', company)), PROFILE, 'order does not matter');
+  assert.equal(pickProfileResult([stranger, listing], at('Rhea', 'Malhotra', company)), '', 'same name, another employer');
+  assert.equal(pickProfileResult([listing], at('Rhea', 'Malhotra', company)), '', 'a directory is not a profile');
+  assert.equal(pickProfileResult([real], at('Rhea', 'Malhotra', 'Other Co')), '', 'right name, wrong company');
+  // A headline that names no employer does not tie the name to this company.
+  const unknown = { url: 'https://in.linkedin.com/in/rhea-malhotra-5591241', title: 'Rhea Malhotra - Mumbai, Maharashtra, India - LinkedIn', snippet: 'Location: Mumbai · 500+ connections on LinkedIn.' };
+  assert.equal(pickProfileResult([unknown], at('Rhea', 'Malhotra', company)), '', 'same name, unknown employer');
+
+  // When two results name the company, the one whose own headline does is stronger.
+  const inTitle = { url: 'https://www.linkedin.com/in/rhea-malhotra-7', title: 'Rhea Malhotra - Chief Financial Officer, Meridian Consumer Products | LinkedIn', snippet: '' };
+  const inSnippet = { url: 'https://www.linkedin.com/in/rhea-malhotra-9', title: 'Rhea Malhotra - Managing Director & Chief Executive Officer | LinkedIn', snippet: 'Feb 24, 2015 · Meridian Properties Limited has been ranked #1 globally …' };
+  assert.equal(pickProfileResult([inSnippet, inTitle], at('Rhea', 'Malhotra', company)), 'https://www.linkedin.com/in/rhea-malhotra-7/');
+  assert.equal(pickProfileResult([inSnippet], at('Rhea', 'Malhotra', company)), 'https://www.linkedin.com/in/rhea-malhotra-9/', 'the snippet still counts');
+
+  // A middle initial may be dropped by the index; a different middle name is another person.
+  const initial = at('Nilesh', 'D Gupta', 'Lupin Limited');
+  assert.equal(pickProfileResult([{ url: 'https://www.linkedin.com/in/nilesh-gupta-1a2b3c', title: 'Nilesh Gupta - President, Lupin | LinkedIn' }], initial),
+    'https://www.linkedin.com/in/nilesh-gupta-1a2b3c/');
+  assert.equal(pickProfileResult([{ url: 'https://www.linkedin.com/in/nilesh-gupta-1a2b3c', title: 'Nilesh Das Gupta - President, Lupin | LinkedIn' }], initial),
+    'https://www.linkedin.com/in/nilesh-gupta-1a2b3c/');
+  assert.equal(pickProfileResult([{ url: 'https://www.linkedin.com/in/nilesh-gupta-1a2b3c', title: 'Nilesh Kumar Gupta - President, Lupin | LinkedIn' }], initial), '');
+  assert.equal(pickProfileResult([{ url: 'https://www.linkedin.com/in/nilesh-gupta-1a2b3c', title: 'Nilesh Gupta - Vice President, Biocon | LinkedIn' }], initial), '');
+
+  // The same two names in the other order belong to someone else.
+  assert.equal(pickProfileResult([{ url: 'https://in.linkedin.com/in/rao-rhea-devika-328b093bb', title: 'Rao Rhea Devika - Chennai, Tamil Nadu, India - LinkedIn India', snippet: 'Honoured to be a part of … Meridian …' }],
+    at('Devika', 'Rao', company)), '');
+  assert.equal(pickProfileResult([{ url: 'https://in.linkedin.com/in/rao-rhea-devika-328b093bb', title: 'Priya Rao heads Meridian Research - LinkedIn' }],
+    at('Devika', 'Rao', company)), '', 'a name inside other words is not the name');
+
+  // A same-name profile with no company is reported for a hand check, never used.
+  const noCompany = { url: 'https://in.linkedin.com/in/rhea-malhotra-9', title: 'Rhea Malhotra - Managing Director & Chief Executive Officer | LinkedIn', snippet: '' };
+  assert.equal(pickProfileResult([noCompany], at('Rhea', 'Malhotra', company)), '');
+  assert.equal(unprovenProfile([noCompany], at('Rhea', 'Malhotra', company)), 'https://www.linkedin.com/in/rhea-malhotra-9/');
+  assert.equal(unprovenProfile([real], at('Rhea', 'Malhotra', company)), '', 'nothing to check once it is proven');
+  assert.equal(unprovenProfile([noCompany], at('Rhea', 'Malhotra', '')), '', 'with no company known, the name alone is the evidence');
+  assert.equal(unprovenProfile([{ url: 'https://en.wikipedia.org/wiki/Rhea', title: 'Rhea Malhotra - Wikipedia' }], at('Rhea', 'Malhotra', company)), '', 'not a profile');
+
+  // Whether a page has anything to do with the person: first name and surname as whole words.
+  assert.equal(resultMentionsName({ title: 'Arun Nair joins Meridian Industries as Chief Operating Officer' }, at('Arun', 'Nair', company)), true);
+  assert.equal(resultMentionsName({ title: 'Nilesh - Wikipedia', snippet: 'Nilesh is a given name. Gupta is a surname.' }, at('Nilesh', 'D Gupta', company)), true);
+  assert.equal(resultMentionsName({ title: 'Manually Sync Offline Files in Windows', snippet: 'Work Folders and Offline Files support' }, at('Arun', 'Nair', company)), false);
+  assert.equal(resultMentionsName({ title: 'Rhea', snippet: '' }, at('Rhea', 'Malhotra', company)), false, 'a first name alone is not the person');
+  assert.equal(resultMentionsName({ title: 'Rhea Malhotra', snippet: '' }, at('Rhea', 'Malhotra', company)), true, 'the name alone is enough for a page to be about the person');
+});
+
+T('blank LinkedIn cell: each state says why it is empty', () => {
+  const why = (person) => blankProfileReason(person);
+  assert.match(why({}), /not looked up yet/i);
+  assert.match(why({ resolveState: 'no_match' }), /no profile naming this person/i);
+  assert.match(why({ resolveState: 'empty' }), /Bing has no results for it at all/i);
+  assert.match(why({ resolveState: 'unrelated' }), /do not mention this person at all[\s\S]*try again later/i);
+  // A same-name profile that names no company: worth a hand check, never auto-filled.
+  assert.match(why({ name: 'Gaurav Pandey', resolveState: 'no_match', resolveDetail: 'unproven' }),
+    /does not mention this company, so it was not used\. To check it yourself, search for: site:linkedin\.com\/in "Gaurav Pandey"/);
+  assert.match(why({ resolveState: 'no_name' }), /name is too incomplete/i);
+  assert.match(why({ resolveState: 'captcha' }), /human check/i);
+  assert.match(why({ resolveState: 'consent' }), /human check|consent/i);
+  assert.match(why({ resolveState: 'error' }), /could not be read/i);
+  for (const state of ['', 'no_match', 'no_name', 'captcha', 'consent', 'error', 'empty', 'unrelated']) {
+    assert.doesNotMatch(why({ name: 'A B', resolveState: state }), /https?:\/\//i, 'a reason is text, never an address');
+  }
+});
+
+T('lookup summaries: the counts and the real reason a lookup stopped', () => {
+  const comp = (resolve) => ({ discovery: { resolve } });
+  assert.equal(lookupSummaryText([]), '');
+  assert.equal(lookupSummaryText([comp({ attempts: 0, resolved: 0, state: 'off' })]), '');
+  assert.equal(lookupSummaryText([comp({ attempts: 4, resolved: 1, state: 'ok' }), comp({ attempts: 2, resolved: 2, state: 'ok' })]),
+    ' · profile lookup: 3/6 found');
+  assert.match(lookupSummaryText([comp({ attempts: 2, resolved: 0, state: 'blocked' })]),
+    / · profile lookup: 0\/2 found — stopped by a Bing check: finish it, then press Find missing LinkedIn URLs$/);
+  assert.match(lookupSummaryText([comp({ attempts: 2, resolved: 0, state: 'blocked', reason: 'unrelated' })]),
+    /Bing answered with unrelated results: try Find missing LinkedIn URLs later$/);
+  assert.match(lookupSummaryText([comp({ attempts: 2, resolved: 0, state: 'blocked', reason: 'error' })]),
+    /Bing could not be read: try Find missing LinkedIn URLs again$/);
+  assert.equal(lookupTitleText({}), '');
+  assert.equal(lookupTitleText(comp({ attempts: 5, resolved: 2, state: 'ok' })), 'profile lookup: 2/5');
+});
+
+T('"Find missing" control: shown only when a press would look someone up, and it says what it does', () => {
+  const person = (name, extra) => ({ name, ...extra });
+  const done = (people) => ({ status: 'done', name: 'Meridian Industries', people });
+  const view = (job, max) => findMissingView(job, max);
+  // nothing to look up: everyone has an address, or was already searched for
+  const complete = { results: [done([person('A B', { url: PROFILE }), person('C D', { url: PROFILE })])] };
+  assert.equal(view(complete).showButton, false);
+  assert.equal(findMissingNote(view(complete), complete), '', 'no note when nothing is missing');
+  const searched = { results: [done([person('A B', { url: PROFILE }), person('C D', { resolveState: 'no_match' })])] };
+  assert.equal(view(searched).showButton, false);
+  assert.match(findMissingNote(view(searched), searched), /1 person has no LinkedIn URL: no profile turned up that ties this person to this company, so the cell stays empty rather than guessed\. Hover a cell for the reason\./);
+  // The same sentence has to hold for every other finished state, not only a plain miss.
+  for (const extra of [{ resolveState: 'empty' }, { resolveState: 'no_name' }, { resolveState: 'no_match', resolveDetail: 'unproven' }]) {
+    const finished = { results: [done([person('C D', extra)])] };
+    assert.equal(view(finished).showButton, false, JSON.stringify(extra));
+    assert.match(findMissingNote(view(finished), finished), /no profile turned up that ties this person to this company/);
+  }
+
+  const open = { results: [done([person('A B', { url: PROFILE }), person('C D', {}), person('E F', { resolveState: 'captcha' })])] };
+  assert.deepEqual([view(open).showButton, view(open).without, view(open).toTry, view(open).cap], [true, 2, 2, 6]);
+  const note = findMissingNote(view(open), open);
+  assert.match(note, /2 people have no LinkedIn URL yet/);
+  assert.match(note, /up to 6 per company per press/, 'the cap is stated');
+  assert.match(note, /about 2 seconds apart/, 'the pacing is stated');
+  assert.match(note, /stops if Bing asks for a human check/, 'the Bing outcome is stated');
+
+  // research running, paused, or a lookup already in flight: never a second press
+  assert.equal(view({ ...open, running: true }).showButton, false);
+  assert.equal(view({ ...open, paused: true }).showButton, false);
+  assert.equal(view({ ...open, finding: { total: 2, done: 1 } }).showButton, false);
+  assert.match(findMissingNote(view({ ...open, finding: { total: 2, done: 1 } }), { ...open, finding: { total: 2, done: 1 } }), /Looking up LinkedIn profiles — 1 of 2/);
+  // a company still being researched is not part of the count
+  assert.equal(view({ results: [{ status: 'working', people: [person('A B', {})] }] }).without, 0);
+  // a possibly-past role is not exported, so it is not looked up either
+  assert.equal(view({ results: [done([person('Old Hand', { currentEmployer: 'review-past' })])] }).without, 0);
+  // what Bing said when it stopped is shown as long as people are still missing
+  const stopped = { ...open, attention: 'Bing needs a human check before LinkedIn profiles can be looked up.' };
+  assert.match(findMissingNote(view(stopped), stopped), /Bing needs a human check/);
+  // Partly searched: the note says how many a press would really look up
+  const partly = { results: [done([person('A B', { url: PROFILE }), person('C D', { resolveState: 'no_match' }), person('E F', {})])] };
+  assert.match(findMissingNote(view(partly), partly),
+    /^2 people have no LinkedIn URL; 1 of them has not been searched for yet\. Looks this person up on Bing — up to 6 per company per press/);
+  const rest = { results: [done([person('A B', { url: PROFILE }), person('C D', { resolveState: 'no_match' }), person('E F', {}), person('G H', {})])] };
+  assert.match(findMissingNote(view(rest), rest), /^3 people have no LinkedIn URL; 2 of them have not been searched for yet\. Looks these people up/);
+});
+
+T('"Find missing" control: the message after a press reports the real outcome', () => {
+  assert.match(findMissingOutcome({ ok: true, state: 'ok', attempts: 4, resolved: 2, stillMissing: 2, leftToTry: 0 }),
+    /Looked up 4 people: found 2 profiles\. 2 have no profile that search returns — left empty, never guessed\./);
+  assert.match(findMissingOutcome({ ok: true, state: 'ok', attempts: 6, resolved: 3, stillMissing: 9, leftToTry: 6 }),
+    /found 3 profiles\. Press again to continue/);
+  assert.match(findMissingOutcome({ ok: true, state: 'ok', attempts: 1, resolved: 1, stillMissing: 0, leftToTry: 0 }),
+    /Looked up 1 person: found 1 profile\.$/);
+  assert.match(findMissingOutcome({ ok: true, state: 'blocked', reason: 'captcha' }), /human check.*press again/);
+  assert.match(findMissingOutcome({ ok: true, state: 'blocked', reason: 'error' }), /could not be read.*press again/);
+  assert.match(findMissingOutcome({ ok: true, state: 'blocked', reason: 'unrelated' }), /unrelated to the names.*Try again later/);
+  assert.match(findMissingOutcome({ ok: true, state: 'none', stillMissing: 2 }), /2 people have no LinkedIn URL, and there is no one left to look up/);
+  assert.match(findMissingOutcome({ ok: true, state: 'none', stillMissing: 0 }), /already has a LinkedIn URL/);
+  assert.match(findMissingOutcome({ ok: false, error: 'Research is still running — the lookup starts once it has finished.' }),
+    /did not start: Research is still running/);
+  assert.match(findMissingOutcome(undefined), /did not start: no answer/);
+});
+
+T('stale results: a stored value that is not a person profile never reaches the CSV', () => {
+  const comp = {
+    name: 'Meridian Industries', status: 'done',
+    people: [
+      { name: 'Old Listing', url: 'https://www.linkedin.com/pub/dir/' },
+      { name: 'Company Link', url: 'https://www.linkedin.com/company/meridian-industries-group/' },
+      { name: 'Look Alike', url: 'https://notlinkedin.com/in/look-alike/' },
+      { name: 'Sub Page', url: 'https://in.linkedin.com/in/sub-page-123/details/experience/?trk=x' }
+    ]
+  };
+  const rows = readCsv(buildCSV([comp])).slice(1);
+  assert.equal(rows[0][9], '');
+  assert.equal(rows[1][9], '');
+  assert.equal(rows[2][9], '');
+  assert.equal(rows[3][9], 'https://www.linkedin.com/in/sub-page-123/', 'the profile a sub-page belongs to');
+});
+
+const anchor = (href, innerText) => ({ href, innerText, closest() { return null; }, parentElement: null });
+
+T('extractBingResults: /pub/ profiles and profile sub-pages are read as that person', () => {
+  const pubWrapped = 'https://www.bing.com/ck/a?!&p=1&u=a1' +
+    Buffer.from('https://www.linkedin.com/pub/devika-rao/').toString('base64url') + '&ntb=1';
+  const anchors = [
+    anchor(pubWrapped, 'Devika Rao - Company Secretary, Meridian Industries | LinkedIn'),
+    anchor('https://in.linkedin.com/in/rhea-malhotra-59446516/details/experience/?trk=x', 'Rhea Malhotra - Meridian Consumer Products Limited | LinkedIn'),
+    anchor('https://www.linkedin.com/pub/dir/Rhea/Malhotra', '2 "Rhea Malhotra" profiles | LinkedIn'),
+    anchor('https://www.linkedin.com/company/meridian-industries-group/', 'Meridian Industries | LinkedIn')
+  ];
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldDocument = globalThis.document;
+  const hadLocation = Object.prototype.hasOwnProperty.call(globalThis, 'location');
+  const oldLocation = globalThis.location;
+  globalThis.document = {
+    title: 'Bing results',
+    body: { innerText: 'Search results' },
+    querySelector(selector) { return selector === '#b_results' ? {} : null; },
+    querySelectorAll(selector) {
+      if (selector === '#b_results li.b_algo') return [];
+      if (selector === 'a[href]') return anchors;
+      return [];
+    }
+  };
+  globalThis.location = { href: 'https://www.bing.com/search?q=acme' };
+  try {
+    const out = extractBingResults();
+    assert.equal(out.profileResultCount, 2);
+    assert.deepEqual(out.results.map(r => r.url).sort(), [
+      'https://www.linkedin.com/in/rhea-malhotra-59446516/',
+      'https://www.linkedin.com/pub/devika-rao/'
+    ]);
+  } finally {
+    if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+    if (hadLocation) globalThis.location = oldLocation; else delete globalThis.location;
+  }
+});
+
+/** A company page as extractOfficialLeadership reads it: JSON-LD blocks and headings. */
+function companyPage({ ld = [], heads = [], links = {} } = {}) {
+  // links[name] are the LinkedIn links inside the element around the heading "name".
+  heads.forEach(h => {
+    h.parentElement = {
+      innerText: h.innerText,
+      querySelectorAll(selector) { return selector.indexOf('linkedin.com') !== -1 ? (links[h.innerText] || []) : []; }
+    };
+  });
+  return {
+    document: {
+      title: 'Leadership | Meridian Industries',
+      body: { innerText: 'Leadership' },
+      querySelector() { return null; },
+      querySelectorAll(selector) {
+        if (selector === 'script[type="application/ld+json"]') return ld.map(text => ({ textContent: JSON.stringify(text) }));
+        if (selector === 'h1,h2,h3,h4,h5') return heads;
+        return [];
+      }
+    },
+    location: { href: 'https://www.meridian.example/leadership', hostname: 'www.meridian.example' }
+  };
+}
+
+function readCompanyPage(setup) {
+  const page = companyPage(setup);
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldDocument = globalThis.document;
+  const hadLocation = Object.prototype.hasOwnProperty.call(globalThis, 'location');
+  const oldLocation = globalThis.location;
+  globalThis.document = page.document;
+  globalThis.location = page.location;
+  try {
+    return extractOfficialLeadership();
+  } finally {
+    if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+    if (hadLocation) globalThis.location = oldLocation; else delete globalThis.location;
+  }
+}
+
+const leader = (tagName, text) => ({ tagName, innerText: text, nextElementSibling: null, parentElement: null });
+
+T('company page: the one profile link in a leader card is that leader\'s address, as published', () => {
+  const heads = [leader('H2', 'Leadership'), leader('H3', 'Rhea Malhotra'), leader('H4', 'Chief Financial Officer')];
+  const out = readCompanyPage({ heads, links: { 'Rhea Malhotra': [{ href: 'https://in.linkedin.com/in/rhea-malhotra-59446516?trk=org-employees' }] } });
+  assert.equal(out.candidates.length, 1, JSON.stringify(out.candidates));
+  assert.equal(out.candidates[0].profileUrl, PROFILE, JSON.stringify(out.candidates));
+  // It is a link the company published, not a search hit: the record says so.
+  const accepted = officialPageCandidate(
+    { ...out.candidates[0], url: 'https://www.meridian.example/leadership', pageTitle: 'Leadership | Meridian Industries' },
+    'https://www.meridian.example', 'Meridian Industries');
+  assert.equal(accepted.profileUrl, PROFILE);
+  assert.equal(accepted.sourceType, 'official');
+  assert.equal(accepted.urlVerified, undefined, 'reading a link is not a verified profile');
+});
+
+T('company page: an ambiguous or non-person link is nobody\'s address', () => {
+  const heads = [leader('H2', 'Leadership'), leader('H3', 'Rhea Malhotra'), leader('H4', 'Chief Financial Officer')];
+  const card = (links) => readCompanyPage({ heads, links: { 'Rhea Malhotra': links } }).candidates[0].profileUrl;
+  assert.equal(card([
+    { href: 'https://www.linkedin.com/in/rhea-malhotra-59446516/' }, { href: 'https://www.linkedin.com/in/other-person/' }
+  ]), '', 'two links in one card');
+  assert.equal(card([{ href: 'https://www.linkedin.com/pub/dir/Rhea/Malhotra' }]), '', 'a directory listing');
+  assert.equal(card([{ href: 'https://www.linkedin.com/company/meridian-industries-group/' }]), '', 'the company page link');
+  assert.equal(card([{ href: 'https://meridian.example/linkedin.com/in/rhea-malhotra/' }]), '', 'a look-alike host');
+});
+
+T('company page: structured data keeps the address it was given', () => {
+  const heads = [leader('H2', 'Leadership'), leader('H3', 'Devika Rao'), leader('H4', 'Executive Director')];
+  const person = (sameAs) => ({ '@type': 'Person', name: 'Devika Rao', jobTitle: 'Executive Director', sameAs });
+  const pub = readCompanyPage({
+    ld: [person(['https://www.linkedin.com/pub/devika-rao/'])],
+    heads
+  });
+  assert.equal(pub.candidates[0].profileUrl, 'https://www.linkedin.com/pub/devika-rao/', '/pub/ is not rewritten into /in/');
+  const lookAlike = readCompanyPage({
+    ld: [person(['https://linkedin.com.meridian.example/in/devika-rao/'])],
+    heads
+  });
+  assert.equal(lookAlike.candidates[0].profileUrl, '');
+  const listing = readCompanyPage({
+    ld: [person(['https://www.linkedin.com/pub/dir/Devika/Rao'])],
+    heads
+  });
+  assert.equal(listing.candidates[0].profileUrl, '');
+});
+
+T('company page: a leader named twice keeps the card that carries the link', () => {
+  // The structured block names her without a link; her visible card has exactly one.
+  const heads = [leader('H2', 'Leadership'), leader('H3', 'Rhea Malhotra'), leader('H4', 'Chief Financial Officer')];
+  const out = readCompanyPage({
+    ld: [{ '@type': 'Person', name: 'Rhea Malhotra', jobTitle: 'Chief Financial Officer' }],
+    heads, links: { 'Rhea Malhotra': [{ href: 'https://www.linkedin.com/in/rhea-malhotra-59446516/' }] }
+  });
+  assert.equal(out.candidates.length, 1);
+  assert.equal(out.candidates[0].role, 'Chief Financial Officer', 'the first role statement is kept');
+  assert.equal(out.candidates[0].profileUrl, PROFILE);
+});
+
+// ---- profile search key: what the lookup asks before Bing ----------------------
+// Answers below are in the two providers' documented shapes: Serper's `organic`
+// list and Brave's `web.results`. Only the network is stood in for.
+
+const withKeys = (keys, extra = {}) =>
+  ({ ...DEFAULT_SETTINGS, keys: { ...DEFAULT_SETTINGS.keys, ...keys }, ...extra });
+const serperAnswer = (organic) => ({ searchParameters: { q: 'x', type: 'search' }, organic });
+const braveAnswer = (results) => ({ query: { original: 'x' }, web: { results, type: 'SearchResults' } });
+
+T('search key: with no key saved the lookup reads Bing alone', () => {
+  assert.equal(activeSearchProvider(withKeys({})), '');
+  assert.equal(activeSearchProvider(DEFAULT_SETTINGS), '');
+  assert.equal(activeSearchProvider(null), '');
+});
+
+T('search key: a saved key is used, whichever row it was saved in', () => {
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k' })), 'serper');
+  assert.equal(activeSearchProvider(withKeys({ brave: 'k' })), 'brave', 'saved in the other row');
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k', brave: 'k' })), 'serper', 'the chosen one');
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k', brave: 'k' }, { searchProvider: 'brave' })), 'brave');
+  // "Bing only" is honoured, even with a key saved.
+  assert.equal(activeSearchProvider(withKeys({ serper: 'k' }, { searchProvider: 'bing' })), '');
+});
+
+T('search key: the key travels in a header, never in the address', () => {
+  const serper = searchRequest('serper', 's3cr3t-key', 'site:linkedin.com/in "A B"');
+  assert.equal(serper.url, SEARCH_PROVIDERS.serper.endpoint);
+  assert.equal(serper.init.method, 'POST');
+  assert.equal(serper.init.headers['X-API-KEY'], 's3cr3t-key');
+  assert.deepEqual(JSON.parse(serper.init.body), { q: 'site:linkedin.com/in "A B"', num: 10 });
+
+  const brave = searchRequest('brave', 'tok-en', 'site:linkedin.com/in "A B"', { count: 7 });
+  assert.equal(brave.init.method, 'GET');
+  assert.equal(brave.init.headers['X-Subscription-Token'], 'tok-en');
+  const url = new URL(brave.url);
+  assert.equal(url.origin + url.pathname, SEARCH_PROVIDERS.brave.endpoint);
+  assert.equal(url.searchParams.get('q'), 'site:linkedin.com/in "A B"');
+  assert.equal(url.searchParams.get('count'), '7');
+  for (const r of [serper, brave]) {
+    assert.ok(!String(r.url).includes('s3cr3t') && !String(r.url).includes('tok-en'), r.url);
+  }
+});
+
+T('search key: a request that cannot be made is refused before any network call', () => {
+  assert.throws(() => searchRequest('serper', '', 'q'), /No Serper key saved/);
+  assert.throws(() => searchRequest('serper', 'k', '  '), /No search query/);
+  assert.throws(() => searchRequest('unknown', 'k', 'q'), /Unknown search provider/);
+  // The two documented public endpoints; no setting can redirect them.
+  assert.deepEqual(Object.values(SEARCH_PROVIDERS).map(p => p.endpoint), [
+    'https://google.serper.dev/search', 'https://api.search.brave.com/res/v1/web/search'
+  ]);
+});
+
+T('search key: each provider\'s answer is read into the one shape the lookup uses', () => {
+  const serper = readSearchAnswer('serper', 200, serperAnswer([
+    { title: 'A B - Chief <b>Financial</b> Officer - Acme | LinkedIn', link: 'https://www.linkedin.com/in/a-b/',
+      snippet: 'Chief Financial Officer at <b>Acme</b>.', position: 1 },
+    { title: 'A B - Wikipedia', link: 'https://en.wikipedia.org/wiki/A_B', snippet: '', position: 2 },
+    { title: '', link: 'https://www.linkedin.com/in/a-b/' }        // the same address again: one result
+  ]));
+  assert.equal(serper.state, 'ok');
+  assert.deepEqual(serper.results, [
+    { title: 'A B - Chief Financial Officer - Acme | LinkedIn', url: 'https://www.linkedin.com/in/a-b/', snippet: 'Chief Financial Officer at Acme.' },
+    { title: 'A B - Wikipedia', url: 'https://en.wikipedia.org/wiki/A_B', snippet: '' }
+  ]);
+  const brave = readSearchAnswer('brave', 200, braveAnswer([
+    { title: 'A B - Acme | LinkedIn', url: 'https://in.linkedin.com/in/a-b', description: 'Chief Financial Officer.' }
+  ]));
+  assert.deepEqual(brave.results,
+    [{ title: 'A B - Acme | LinkedIn', url: 'https://in.linkedin.com/in/a-b', snippet: 'Chief Financial Officer.' }]);
+  // It is the shape the strict matcher reads, so the rule is the same as for Bing.
+  assert.equal(pickProfileResult(serper.results, { firstName: 'A', lastName: 'B', company: 'Acme' }), 'https://www.linkedin.com/in/a-b/');
+  assert.equal(pickProfileResult(serper.results, { firstName: 'A', lastName: 'B', company: 'Other Co' }), '',
+    'a profile at another company is not this person');
+});
+
+T('search key: no results is an answer, and a failure is named for what it is', () => {
+  assert.deepEqual(readSearchAnswer('serper', 200, serperAnswer([])), { state: 'ok', results: [], message: '' });
+  assert.deepEqual(readSearchAnswer('serper', 200, {}), { state: 'ok', results: [], message: '' });
+  assert.equal(readSearchAnswer('serper', 200, null).state, 'error', 'a 200 that is not the JSON it should be');
+  assert.equal(readSearchAnswer('serper', 200, 'not json').state, 'error');
+  for (const status of [401, 403, 422]) {
+    const a = readSearchAnswer('serper', status, { message: 'Unauthorized' });
+    assert.equal(a.state, 'no-key');
+    assert.match(a.message, /Serper did not accept the key/);
+  }
+  for (const status of [402, 429]) assert.equal(readSearchAnswer('brave', status, null).state, 'quota');
+  assert.match(readSearchAnswer('brave', 429, null).message, /Brave Search has no free queries left/);
+  const down = readSearchAnswer('brave', 503, null);
+  assert.equal(down.state, 'error');
+  assert.match(down.message, /could not be read \(HTTP 503\)/);
+  // A failure never carries results that could be used.
+  for (const a of [down, readSearchAnswer('serper', 403, null)]) assert.deepEqual(a.results, []);
+});
+
+T('search key: the Test button says whether a lookup will work', () => {
+  assert.match(SEARCH_TEST_QUERY, /^site:linkedin\.com\/in "[^"]+"$/);
+  const good = searchTestOutcome('serper', readSearchAnswer('serper', 200, serperAnswer([
+    { title: 'Satya Nadella - Microsoft | LinkedIn', link: 'https://www.linkedin.com/in/satyanadella/' }
+  ])));
+  assert.deepEqual([good.ok, good.message], [true, 'OK — Serper returned 1 LinkedIn profile for ' + SEARCH_TEST_QUERY]);
+  const rejected = searchTestOutcome('serper', readSearchAnswer('serper', 403, null));
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /did not accept the key/);
+  const none = searchTestOutcome('brave', readSearchAnswer('brave', 200, braveAnswer([
+    { title: 'Satya Nadella - Wikipedia', url: 'https://en.wikipedia.org/wiki/Satya_Nadella' }
+  ])));
+  assert.equal(none.ok, false);
+  assert.match(none.error, /key was accepted, but the answer held no LinkedIn profile/);
+});
+
+T('search key: the two providers are rows of the key vault, with status and expiry', () => {
+  assert.ok(KEY_PROVIDERS.includes('serper') && KEY_PROVIDERS.includes('brave'));
+  assert.ok(emptyKeyMeta().serper && emptyKeyMeta().brave);
+  assert.equal(DEFAULT_SETTINGS.keys.serper, '');
+  assert.equal(DEFAULT_SETTINGS.keys.brave, '');
+  assert.equal(DEFAULT_SETTINGS.searchProvider, 'serper', 'a key, once saved, is used without another setting');
+});
+
+T('search key: a cell says where a found address came from', () => {
+  assert.equal(foundByLabel({ foundBy: 'serper' }), 'Found by a profile search through Serper');
+  assert.equal(foundByLabel({ foundBy: 'brave' }), 'Found by a profile search through Brave Search');
+  assert.equal(foundByLabel({ foundBy: 'bing' }), 'Found by a profile search on Bing');
+  assert.equal(foundByLabel({}), 'Found by a profile search', 'an address found before the source was kept');
+});
+
+T('search key: the message after a pass that could not use the key says so first', () => {
+  const res = { ok: true, state: 'ok', attempts: 4, resolved: 1, stillMissing: 3, leftToTry: 0,
+    keyError: 'Serper did not accept the key. Check it in Settings.' };
+  assert.match(findMissingOutcome(res),
+    /^Serper did not accept the key\. Check it in Settings\. Bing was used instead\. Looked up 4 people: found 1 profile\./);
+  assert.ok(findMissingOutcome({ ...res, keyError: '' }).startsWith('Looked up 4 people'));
+});
+
+T('search key: the line under the button names the source a press will really ask', () => {
+  const job = () => ({ results: [company('Acme Corp', [person('A B')])] });
+  const note = (search) => findMissingNote(findMissingView(job(), 6, search), job());
+  assert.match(note(''), /Looks this person up on Bing — up to 6 per company per press, about 2 seconds apart; stops if Bing asks for a human check\.$/);
+  assert.match(note('serper'), /Looks this person up through Serper — up to 6 per company per press, about 2 seconds apart\.$/);
+  assert.match(note('brave'), /Looks this person up through Brave Search — up to 6 per company per press, about 2 seconds apart\.$/);
+  assert.equal(findMissingView(job(), 6, 'unknown').search, '', 'an unknown source is none');
+});
+
+T('search key: Bing\'s unrelated page is explained as a limit, with the way out', () => {
+  assert.match(blankProfileReason({ resolveState: 'unrelated' }),
+    /how Bing answers while it limits automated searches from a network[\s\S]*not a sign that there is no profile[\s\S]*add a profile search key in Settings/);
+  assert.match(findMissingOutcome({ ok: true, state: 'blocked', reason: 'unrelated' }),
+    /unrelated to the names[\s\S]*limits automated searches from a network[\s\S]*Nothing is guessed[\s\S]*add a free profile search key in Settings/);
+});
+
+T('search key: Troubleshoot points at the key only when there is none to use', () => {
+  const missing = company('Acme Corp', [person('A B')]);
+  let f = findingOf(diagnose(withResults([missing])), 'setting-search');
+  assert.equal(f.level, 'info');
+  assert.equal(f.fix, 'open-settings');
+  assert.match(f.title, /No profile search key is saved/);
+  assert.match(f.detail, /1 person has no LinkedIn URL[\s\S]*free Serper key/);
+  // Everyone has an address: nothing to look up, so nothing to suggest.
+  assert.equal(findingOf(diagnose(withResults([acme()])), 'setting-search'), null);
+  // A working key is a note, not a problem.
+  f = findingOf(diagnose(withResults([missing], { settings: { ...facts().settings, searchKey: true } })), 'setting-search');
+  assert.equal(f.level, 'info');
+  assert.equal(f.fix, null);
+  assert.match(f.title, /Profile search: Serper \(key saved\)/);
+  // "Bing only" was chosen on purpose: respected, not second-guessed.
+  assert.equal(findingOf(diagnose(withResults([missing], {
+    settings: { ...facts().settings, searchProvider: 'bing' } })), 'setting-search'), null);
+  // The key is saved but was not accepted: that is worth a warning.
+  const rejected = withResults([missing], { settings: { ...facts().settings, searchKey: true } });
+  rejected.job.searchKeyError = 'Serper did not accept the key. Check it in Settings.';
+  f = findingOf(diagnose(rejected), 'setting-search');
+  assert.equal(f.level, 'warn');
+  assert.equal(f.fix, 'open-settings');
+  assert.match(f.detail, /Serper did not accept the key[\s\S]*read Bing’s results page instead/);
+});
+
+// ---- the real worker, end to end ------------------------------------------------
+// background.js runs unmodified against a small Chrome stand-in. Every page it
+// opens is a fixed result page in the shape Bing, LinkedIn and a company site
+// really return, so each run below repeats exactly and nothing touches the network.
+
+const realSetTimeout = globalThis.setTimeout;
+const SITE = 'https://www.meridian.example';
+const COMPANY_PAGE = 'https://www.linkedin.com/company/meridian-industries-group/';
+const bingWrapped = (url) => 'https://www.bing.com/ck/a?!&p=1&u=a1' +
+  Buffer.from(url).toString('base64url') + '&ntb=1';
+const queryOf = (url) => { try { return new URL(url).searchParams.get('q') || ''; } catch (e) { return ''; } };
+
+// The worker paces its real page loads in seconds; here every wait is 1 ms.
+function fastTimers(on) {
+  globalThis.setTimeout = on
+    ? (fn, ms, ...rest) => realSetTimeout(fn, 1, ...rest)
+    : realSetTimeout;
+}
+
+/** A Bing page as the injected extractor reads it: one result card per row. */
+function bingPage(results, mood) {
+  if (mood === 'captcha') {
+    return { doc: { title: 'Verify you are human', body: { innerText: 'Verify you are human' }, querySelector() { return null; }, querySelectorAll() { return []; } } };
+  }
+  if (mood === 'consent') {
+    return { doc: { title: 'Bing', body: { innerText: 'Before you continue to Bing' }, querySelector() { return null; }, querySelectorAll() { return []; } } };
+  }
+  const cards = results.map(r => {
+    const card = { innerText: r.title + ' ' + (r.snippet || '') };
+    const anchor = { href: r.href || r.url, innerText: r.title, closest() { return card; }, parentElement: card };
+    card.querySelector = s => s === 'h2 a' ? anchor
+      : (s === '.b_caption p' ? { innerText: r.snippet || '' } : null);
+    return card;
+  });
+  return {
+    doc: {
+      title: 'Bing', body: { innerText: 'Search' },
+      querySelector(s) { return s === '#b_results' ? {} : null; },
+      querySelectorAll(s) { return s === '#b_results li.b_algo' ? cards : []; }
+    }
+  };
+}
+
+const LI_COMPANY = {
+  found: true, authwall: false, blocked: false, name: 'Meridian Industries', industry: 'Chemicals',
+  size: '10,001+ employees', hq: 'Mumbai, Maharashtra, India', website: SITE + '/'
+};
+const LEADERS = [
+  { name: 'Rhea Malhotra', role: 'Chief Financial Officer' },
+  { name: 'Devika Rao', role: 'Executive Director' },
+  { name: 'Arun Nair', role: 'Chief Operating Officer' },
+  { name: 'Kiran Shah', role: 'President' }
+];
+const leadershipPage = (candidates, extra) => Object.assign({
+  blocked: false, title: 'Leadership | Meridian Industries', url: SITE + '/leadership', candidates, links: [],
+  page: { title: 'Leadership | Meridian Industries', description: '', text: 'Our leadership', structured: null, linkedinUrl: '' }
+}, extra || {});
+const homePage = () => leadershipPage([], {
+  url: SITE + '/', title: 'Meridian Industries',
+  links: [{ url: SITE + '/leadership', text: 'Leadership', score: 2 }],
+  page: { title: 'Meridian Industries', description: '', text: 'Welcome', structured: null, linkedinUrl: '' }
+});
+const WITHOUT_PROFILES = [
+  { url: 'https://en.wikipedia.org/wiki/Meridian', title: 'Meridian - Wikipedia', snippet: 'Meridian may refer to:' },
+  { url: SITE + '/news', title: 'News | Meridian Industries', snippet: 'Press releases.' }
+];
+/** Pages that name the person but are not LinkedIn: a real "no profile", as Bing answers it. */
+const namedResults = (name) => {
+  const [first, last] = name.split(' ');
+  return [
+    { url: SITE + '/news/' + name.toLowerCase().replace(/\s+/g, '-'), title: name + ' speaks at an industry event', snippet: 'Read the keynote summary.' },
+    { url: 'https://en.wikipedia.org/wiki/' + first + '_(given_name)', title: first + ' (given name) - Wikipedia', snippet: first + ' is a given name.' },
+    { url: 'https://en.wikipedia.org/wiki/' + last, title: last + ' - Wikipedia', snippet: last + ' is a surname.' }
+  ];
+};
+const namedButNotLinkedIn = (name) => bingPage(namedResults(name));
+// What Bing really returned for people's names: the profile next to a
+// same-name stranger and a /pub/dir/ listing, wrapped in Bing's redirect.
+const NAME_PAGES = {
+  'Rhea Malhotra': () => bingPage([
+    {
+      href: bingWrapped('https://in.linkedin.com/in/rhea-malhotra-59446516?trk=public_profile_browsemap'),
+      title: 'Rhea Malhotra - Meridian Consumer Products Limited | LinkedIn',
+      snippet: 'With an investment of IDR 500 billion, this future-ready facility reflects our long-term commitment to …'
+    },
+    {
+      href: bingWrapped('https://in.linkedin.com/in/rhea-malhotra'),
+      title: 'Rhea Malhotra - Executive Accountant at Harry Fashion LLP | LinkedIn',
+      snippet: 'Executive Accountant at Harry Fashion LLP · Aspiring Product Manager with 2+ years of experience …'
+    },
+    {
+      url: 'https://www.linkedin.com/pub/dir/Rhea/Malhotra',
+      title: '2 "Rhea Malhotra" profiles | LinkedIn',
+      snippet: 'View the profiles of professionals named "Rhea Malhotra" on LinkedIn.'
+    }
+  ]),
+  'Devika Rao': () => bingPage([
+    { url: 'https://www.linkedin.com/pub/devika-rao/', title: 'Devika Rao - Executive Director, Meridian Industries | LinkedIn' }
+  ]),
+  'Kiran Shah': () => bingPage([
+    { url: 'https://in.linkedin.com/in/kiran-shah-9302671', title: 'Kiran Shah - Deloitte Consulting | LinkedIn' },
+    ...namedResults('Kiran Shah')
+  ]),
+  // Nothing about this person is on LinkedIn; Bing answers with pages that do name them.
+  'Arun Nair': () => namedButNotLinkedIn('Arun Nair')
+};
+// A person query is `site:linkedin.com/in "<Name>"`, with or without the company
+// after it. The company's own queries start the same way, so the name decides.
+const personNameIn = (q) => Object.keys(NAME_PAGES).find(n => q === 'site:linkedin.com/in "' + n + '"' ||
+  q.startsWith('site:linkedin.com/in "' + n + '" '));
+const isPersonQuery = (q) => !!personNameIn(q);
+const personPageFor = (q) => NAME_PAGES[personNameIn(q)]();
+
+/** The "normal" site: the company is on LinkedIn, its leadership page names people without links, and no company query returns a profile. */
+function companySite(url, leaders) {
+  if (/bing\.com\/search\?/.test(url)) {
+    const q = queryOf(url);
+    return isPersonQuery(q) ? personPageFor(q) : bingPage(WITHOUT_PROFILES);
+  }
+  if (/linkedin\.com\/company\//.test(url)) return { data: LI_COMPANY };
+  // the crawler opens the site with and without the "www." prefix
+  if (/^https:\/\/(?:www\.)?meridian\.example\/leadership\/?$/.test(url)) return { data: leadershipPage(leaders || LEADERS) };
+  if (/^https:\/\/(?:www\.)?meridian\.example\//.test(url)) return { data: homePage() };
+  return null;
+}
+const COMPANY_QUERY = /Meridian Industries" \("CEO"/;
+
+/**
+ * Boots a fresh copy of background.js on a stand-in for the Chrome APIs.
+ * `respond(url)` returns the page the worker finds at that address:
+ *   { doc }  a Bing page, read by the real extractor
+ *   { data } what a LinkedIn/company page extractor returns
+ *   { slow } ms to wait first   { fail } the tab cannot be read
+ * `fetch` stands in for the network: the search APIs answer from there.
+ */
+async function startWorker({ respond, settings, job, fetch: fakeFetch }) {
+  const store = {};
+  if (settings) store.settings = settings;
+  if (job) store.job = job;
+  const tabs = new Map();
+  let nextId = 10;
+  let handler = null;
+  const notes = [];
+  const opened = [];
+  const clone = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+  globalThis.chrome = {
+    storage: { local: {
+      get: async (keys) => {
+        const out = {};
+        for (const k of (Array.isArray(keys) ? keys : [keys])) if (k in store) out[k] = clone(store[k]);
+        return out;
+      },
+      set: async (obj) => { for (const [k, v] of Object.entries(obj)) store[k] = clone(v); },
+      clear: async () => { for (const k of Object.keys(store)) delete store[k]; }
+    } },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    notifications: { create: async (id) => { notes.push(id); } },
+    tabs: {
+      onActivated: { addListener: () => {} },
+      create: async () => { const id = ++nextId; tabs.set(id, { id, url: 'about:blank', status: 'complete' }); return { ...tabs.get(id) }; },
+      get: async (id) => { const t = tabs.get(id); if (!t) throw new Error('No tab with id: ' + id + '.'); return { ...t }; },
+      update: async (id, props) => {
+        const t = tabs.get(id);
+        if (!t) throw new Error('No tab with id: ' + id + '.');
+        if (props.url) { t.url = props.url; t.status = 'complete'; }
+        return { ...t };
+      },
+      remove: async (id) => { tabs.delete(id); }
+    },
+    scripting: { executeScript: async ({ target, func }) => {
+      const url = (tabs.get(target.tabId) || {}).url || '';
+      const reply = respond(url);
+      opened.push(url);
+      if (reply && reply.slow) await new Promise(r => realSetTimeout(r, reply.slow));
+      if (reply && reply.fail) throw new Error('The tab was closed.');
+      if (!reply || !reply.doc) return [{ result: reply ? reply.data : null }];
+      // A Bing page: the worker's own extractor reads it, as it would in the browser.
+      const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+      const oldDocument = globalThis.document;
+      const hadLocation = Object.prototype.hasOwnProperty.call(globalThis, 'location');
+      const oldLocation = globalThis.location;
+      globalThis.document = reply.doc;
+      globalThis.location = { href: url };
+      try { return [{ result: func() }]; } finally {
+        if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+        if (hadLocation) globalThis.location = oldLocation; else delete globalThis.location;
+      }
+    } },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+    runtime: {
+      onMessage: { addListener: (fn) => { handler = fn; } },
+      onInstalled: { addListener: () => {} },
+      getManifest: () => ({ version: 'test' }),
+      getPlatformInfo: () => {}
+    }
+  };
+  if (fakeFetch) globalThis.fetch = fakeFetch;
+  await import(new URL('../background.js?flow=' + (++startWorker.count), import.meta.url).href);
+  await new Promise(r => realSetTimeout(r, 5));
+  const send = (msg, ms) => new Promise((resolve, reject) => {
+    const timer = realSetTimeout(() => reject(new Error('no reply to "' + msg.type + '"')), ms || 15000);
+    handler(msg, {}, (value) => { clearTimeout(timer); resolve(value); });
+  });
+  return { store, notes, opened, send };
+}
+startWorker.count = 0;
+
+async function withWorker(options, run) {
+  const hadChrome = Object.prototype.hasOwnProperty.call(globalThis, 'chrome');
+  const oldChrome = globalThis.chrome;
+  const hadFetch = Object.prototype.hasOwnProperty.call(globalThis, 'fetch');
+  const oldFetch = globalThis.fetch;
+  let worker = null;
+  fastTimers(true);
+  try {
+    worker = await startWorker(options);
+    await run(worker);
+  } finally {
+    fastTimers(false);
+    if (hadChrome) globalThis.chrome = oldChrome; else delete globalThis.chrome;
+    if (options.fetch) {
+      if (hadFetch) globalThis.fetch = oldFetch; else delete globalThis.fetch;
+    }
+  }
+}
+
+const waitUntil = async (test, ms) => {
+  const t0 = Date.now();
+  for (;;) {
+    if (test()) return;
+    if (Date.now() - t0 > (ms || 15000)) throw new Error('timed out waiting for the worker');
+    await new Promise(r => realSetTimeout(r, 2));
+  }
+};
+const researchMeridian = async (w) => {
+  await w.send({ type: 'start', items: [{ type: 'name', name: 'Meridian Industries', input: 'Meridian Industries' }] });
+  await waitUntil(() => w.store.job && !w.store.job.running);
+  return w.store.job.results[0];
+};
+/** The CSV as the Download button would write it, keyed by full name. */
+const csvByName = (store) => {
+  const table = readCsv(buildCSV(store.job.results.filter(c => c.status === 'done')));
+  const head = table[0];
+  return Object.fromEntries(table.slice(1).map(r => {
+    const row = Object.fromEntries(head.map((h, i) => [h, r[i]]));
+    return [row.PROSPECT_FIRST_NAME + ' ' + row.PROSPECT_LAST_NAME, row];
+  }));
+};
+const personQueries = (opened) => opened.map(queryOf).filter(isPersonQuery);
+
+await TA('worker: the reported run, reproduced — people found, LINKEDIN_URL empty, nobody looked up', async () => {
+  await withWorker({ respond: companySite }, async (w) => {
+    const comp = await researchMeridian(w);
+    assert.equal(comp.status, 'done', comp.error);
+    assert.equal(comp.people.length, 4, JSON.stringify({ outcome: comp.outcome, website: comp.website, discovery: comp.discovery, opened: w.opened }));
+    assert.ok(comp.people.every(p => p.sourceType === 'official' && p.url === ''), 'leadership-page people carry no link');
+    const rows = csvByName(w.store);
+    assert.equal(Object.keys(rows).length, 4);
+    assert.ok(Object.values(rows).every(r => r.LINKEDIN_URL === ''), 'the last column is empty');
+    assert.deepEqual(comp.discovery.resolve, { attempts: 0, resolved: 0, state: 'off' }, 'the lookup is off by default');
+    assert.equal(personQueries(w.opened).length, 0, 'nobody was searched for by name');
+  });
+});
+
+await TA('worker: "Find missing" fills a finished run, and the CSV holds exactly the stored address', async () => {
+  await withWorker({ respond: companySite }, async (w) => {
+    await researchMeridian(w);
+    const before = w.opened.length;
+    const res = await w.send({ type: 'findMissing' });
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.state, 'ok');
+    assert.equal(res.attempts, 4);
+    assert.equal(res.resolved, 2);
+    const rows = csvByName(w.store);
+    assert.equal(rows['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'the real profile, not the same-name stranger');
+    assert.equal(rows['Devika Rao'].LINKEDIN_URL, 'https://www.linkedin.com/pub/devika-rao/');
+    assert.equal(rows['Kiran Shah'].LINKEDIN_URL, '', 'same name at another employer is not this person');
+    assert.equal(rows['Arun Nair'].LINKEDIN_URL, '', 'nothing indexed: left empty');
+    for (const p of w.store.job.results[0].people) {
+      assert.equal(csvByName(w.store)[p.name].LINKEDIN_URL, linkedinUrlForExport(p.url), p.name);
+    }
+    const rhea = w.store.job.results[0].people.find(p => p.name === 'Rhea Malhotra');
+    assert.equal(rhea.url, PROFILE);
+    assert.equal(rhea.urlVerified, false, 'a search hit is not a loaded profile');
+    assert.equal(rhea.linkedinSource, 'search');
+    assert.equal(rhea.resolveState, 'auto');
+    // Only person lookups were added; research did not run again.
+    const added = w.opened.slice(before);
+    assert.equal(added.length, 6, 'four people, two of them retried with the company: ' + added.length);
+    assert.ok(added.every(u => isPersonQuery(queryOf(u))));
+    assert.equal(w.store.job.finding, null, 'the pass is closed');
+    // A second pass has nothing to do: a finished miss is not searched again.
+    const again = await w.send({ type: 'findMissing' });
+    assert.deepEqual([again.ok, again.state, again.attempts, again.resolved, again.stillMissing, again.leftToTry],
+      [true, 'none', 0, 0, 2, 0]);
+    assert.equal(w.opened.length, before + 6, 'no page was opened');
+  });
+});
+
+await TA('worker: "Find missing" is capped per company and continues where it stopped', async () => {
+  await withWorker({ respond: companySite, settings: { ...DEFAULT_SETTINGS, maxResolvePerCompany: 2 } }, async (w) => {
+    await researchMeridian(w);
+    const first = await w.send({ type: 'findMissing' });
+    assert.deepEqual([first.state, first.attempts, first.leftToTry], ['ok', 2, 2]);
+    const tried = () => w.store.job.results[0].people.filter(p => p.resolveState).map(p => p.name).sort();
+    const firstNames = tried();
+    assert.equal(firstNames.length, 2);
+    const second = await w.send({ type: 'findMissing' });
+    assert.deepEqual([second.state, second.attempts, second.leftToTry], ['ok', 2, 0]);
+    assert.equal(tried().length, 4);
+    for (const name of firstNames) assert.ok(tried().includes(name));
+    const third = await w.send({ type: 'findMissing' });
+    assert.equal(third.state, 'none');
+  });
+});
+
+await TA('worker: when Bing asks for a human check the lookup stops, says so, and writes no address', async () => {
+  let blocked = true;
+  const site = (url) => {
+    const reply = companySite(url);
+    if (blocked && reply && reply.doc && isPersonQuery(queryOf(url))) return bingPage([], 'captcha');
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.equal(res.state, 'blocked');
+    assert.equal(res.resolved, 0);
+    assert.ok(Object.values(csvByName(w.store)).every(r => r.LINKEDIN_URL === ''));
+    assert.match(String(w.store.job.attention), /human check/i);
+    assert.ok(w.notes.includes('ls-resolve'), 'the user is told');
+    const stopped = w.store.job.results[0].people.filter(p => p.resolveState === 'captcha');
+    assert.equal(stopped.length, 2, 'it takes two refusals to stop');
+    assert.equal(w.store.job.finding, null);
+    // Once the check is done, the same button finishes the job.
+    blocked = false;
+    const after = await w.send({ type: 'findMissing' });
+    assert.deepEqual([after.state, after.attempts, after.resolved], ['ok', 4, 2]);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(w.store.job.attention, null);
+  });
+});
+
+await TA('worker: "Find missing" waits for a running research and never shares its search tab', async () => {
+  const site = (url) => {
+    const reply = companySite(url);
+    if (reply && reply.doc && COMPANY_QUERY.test(queryOf(url))) return { ...reply, slow: 400 };
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await w.send({ type: 'start', items: [{ type: 'name', name: 'Meridian Industries', input: 'Meridian Industries' }] });
+    const res = await w.send({ type: 'findMissing' });
+    assert.equal(res.ok, false);
+    assert.match(String(res.error), /running/i);
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.equal(personQueries(w.opened).length, 0);
+  });
+});
+
+await TA('worker: a lookup switched on for the run fills the address during research', async () => {
+  await withWorker({ respond: companySite, settings: { ...DEFAULT_SETTINGS, resolveProfiles: true } }, async (w) => {
+    const comp = await researchMeridian(w);
+    const rows = csvByName(w.store);
+    assert.equal(rows['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(rows['Devika Rao'].LINKEDIN_URL, 'https://www.linkedin.com/pub/devika-rao/');
+    assert.equal(rows['Kiran Shah'].LINKEDIN_URL, '');
+    assert.deepEqual([comp.discovery.resolve.attempts, comp.discovery.resolve.resolved, comp.discovery.resolve.state], [4, 2, 'ok']);
+    const rhea = comp.people.find(p => p.name === 'Rhea Malhotra');
+    assert.deepEqual([rhea.urlVerified, rhea.linkedinSource], [false, 'search']);
+  });
+});
+
+await TA('worker: a profile found while researching keeps its address all the way to the CSV', async () => {
+  const site = (url) => {
+    const reply = companySite(url);
+    if (reply && reply.doc && COMPANY_QUERY.test(queryOf(url))) {
+      return bingPage([
+        {
+          href: bingWrapped('https://in.linkedin.com/in/rhea-malhotra-59446516?trk=organization-update_front-thread_actor'),
+          title: 'Rhea Malhotra - Chief Financial Officer - Meridian Industries | LinkedIn',
+          snippet: 'Chief Financial Officer at Meridian Industries.'
+        },
+        {
+          url: 'https://in.linkedin.com/in/arun-nair-88/details/experience/',
+          title: 'Arun Nair - Chief Operating Officer - Meridian Industries | LinkedIn',
+          snippet: 'Chief Operating Officer at Meridian Industries.'
+        },
+        {
+          url: 'https://www.linkedin.com/pub/devika-rao/',
+          title: 'Devika Rao - Executive Director - Meridian Industries | LinkedIn',
+          snippet: 'Executive Director at Meridian Industries.'
+        },
+        { url: COMPANY_PAGE, title: 'Meridian Industries - Company | LinkedIn', snippet: '10,001+ employees' },
+        { url: 'https://in.linkedin.com/in/kiran-shah-9302671', title: 'Kiran Shah - President - Deloitte | LinkedIn', snippet: 'President at Deloitte.' },
+        { url: 'https://www.linkedin.com/pub/dir/Rhea/Malhotra', title: '2 "Rhea Malhotra" profiles | LinkedIn', snippet: 'View the profiles…' },
+        ...WITHOUT_PROFILES
+      ]);
+    }
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    const comp = await researchMeridian(w);
+    const rows = csvByName(w.store);
+    assert.deepEqual(Object.keys(rows).sort(), ['Arun Nair', 'Devika Rao', 'Rhea Malhotra']);
+    assert.equal(rows['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'tracking removed, country host canonicalised');
+    assert.equal(rows['Arun Nair'].LINKEDIN_URL, 'https://www.linkedin.com/in/arun-nair-88/', 'a profile sub-page is that profile');
+    assert.equal(rows['Devika Rao'].LINKEDIN_URL, 'https://www.linkedin.com/pub/devika-rao/', '/pub/ is handled like /in/');
+    for (const p of comp.people) {
+      assert.equal(p.url, rows[p.name].LINKEDIN_URL, p.name + ': stored value = CSV value');
+      assert.equal(p.urlVerified, true, p.name + ': the result itself is the evidence');
+    }
+    assert.ok(!JSON.stringify(rows).includes('/company/'), 'a company page is never a person');
+    assert.equal(personQueries(w.opened).length, 0, 'no lookup needed');
+  });
+});
+
+await TA('worker: a link the company publishes for a leader is that leader\'s address, labelled as such', async () => {
+  const leaders = [
+    { name: 'Rhea Malhotra', role: 'Chief Financial Officer', profileUrl: PROFILE },
+    { name: 'Devika Rao', role: 'Executive Director' },
+    { name: 'Kiran Shah', role: 'President', profileUrl: 'https://www.linkedin.com/pub/dir/Kiran/Shah' }
+  ];
+  await withWorker({ respond: (url) => companySite(url, leaders) }, async (w) => {
+    const comp = await researchMeridian(w);
+    const rows = csvByName(w.store);
+    assert.equal(rows['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(rows['Devika Rao'].LINKEDIN_URL, '');
+    assert.equal(rows['Kiran Shah'].LINKEDIN_URL, '', 'a directory listing is not a profile');
+    const rhea = comp.people.find(p => p.name === 'Rhea Malhotra');
+    assert.deepEqual([rhea.urlVerified, rhea.linkedinSource], [false, 'official-page'], 'not mislabelled as search-verified');
+  });
+});
+
+await TA('worker: a good address found in search is never replaced by a weaker one', async () => {
+  const leaders = [
+    { name: 'Rhea Malhotra', role: 'Chief Financial Officer', profileUrl: 'https://www.linkedin.com/in/rhea-malhotra-old/' },
+    { name: 'Devika Rao', role: 'Executive Director' }
+  ];
+  const site = (url) => {
+    const reply = companySite(url, leaders);
+    if (reply && reply.doc && COMPANY_QUERY.test(queryOf(url))) {
+      return bingPage([
+        { href: bingWrapped('https://in.linkedin.com/in/rhea-malhotra-59446516?trk=x'), title: 'Rhea Malhotra - Chief Financial Officer - Meridian Industries | LinkedIn', snippet: 'Chief Financial Officer at Meridian Industries.' },
+        ...WITHOUT_PROFILES
+      ]);
+    }
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    const comp = await researchMeridian(w);
+    const rhea = comp.people.find(p => p.name === 'Rhea Malhotra');
+    assert.equal(rhea.url, PROFILE);
+    assert.deepEqual([rhea.urlVerified, rhea.linkedinSource], [true, undefined]);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(csvByName(w.store)['Devika Rao'].LINKEDIN_URL, '');
+  });
+});
+
+await TA('worker: a search page that cannot be read leaves the cell empty and explains it', async () => {
+  const site = (url) => {
+    const reply = companySite(url);
+    if (isPersonQuery(queryOf(url))) return { fail: true };
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.equal(res.state, 'blocked');
+    assert.equal(res.resolved, 0);
+    assert.ok(Object.values(csvByName(w.store)).every(r => r.LINKEDIN_URL === ''));
+    assert.equal(w.store.job.results[0].people.filter(p => p.resolveState === 'error').length, 2);
+  });
+});
+
+await TA('worker: consent and "no results" are reported as what they are', async () => {
+  let mood = 'consent';
+  const site = (url) => {
+    const reply = companySite(url);
+    if (mood && isPersonQuery(queryOf(url))) return bingPage([], mood);
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.equal(res.state, 'blocked');
+    assert.equal(w.store.job.results[0].people.filter(p => p.resolveState === 'consent').length, 2);
+    mood = '';
+    const after = await w.send({ type: 'findMissing' });
+    assert.equal(after.resolved, 2);
+  });
+});
+
+await TA('worker: a blank LINKEDIN_URL stays blank for a person with no profile at all', async () => {
+  const site = (url) => {
+    const reply = companySite(url);
+    if (reply && reply.doc && isPersonQuery(queryOf(url))) return namedButNotLinkedIn(personNameIn(queryOf(url)));
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.attempts, res.resolved, res.stillMissing, res.leftToTry], ['ok', 4, 0, 4, 0]);
+    assert.ok(Object.values(csvByName(w.store)).every(r => r.LINKEDIN_URL === ''));
+    assert.ok(w.store.job.results[0].people.every(p => p.resolveState === 'no_match'));
+    assert.equal(w.store.job.attention, null, 'an honest miss is not an emergency');
+  });
+});
+
+await TA('worker: when Bing answers with pages unrelated to the names, the pass stops early and writes nobody off', async () => {
+  let offDay = true;
+  const site = (url) => {
+    const reply = companySite(url);
+    if (offDay && reply && reply.doc && isPersonQuery(queryOf(url))) return bingPage(WITHOUT_PROFILES);
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.reason, res.attempts, res.resolved, res.leftToTry], ['blocked', 'unrelated', 2, 0, 4]);
+    assert.match(String(w.store.job.attention), /nothing to do with the names being searched/);
+    assert.match(lookupSummaryText(w.store.job.results), /Bing answered with unrelated results/);
+    const people = w.store.job.results[0].people;
+    assert.equal(people.filter(p => p.resolveState === 'unrelated').length, 2);
+    assert.ok(people.every(p => p.resolveState !== 'no_match'), '"no profile" is never claimed on a page like that');
+    assert.ok(Object.values(csvByName(w.store)).every(r => r.LINKEDIN_URL === ''));
+    // A second press while Bing is still off reaches the two people the first
+    // one never got to, instead of asking the same two names again.
+    const second = await w.send({ type: 'findMissing' });
+    assert.deepEqual([second.state, second.attempts, second.resolved, second.leftToTry], ['blocked', 2, 0, 4]);
+    assert.deepEqual(w.store.job.results[0].people.filter(p => p.resolveState === 'unrelated').map(p => p.name).sort(),
+      ['Arun Nair', 'Devika Rao', 'Kiran Shah', 'Rhea Malhotra']);
+    // Later, when Bing answers properly, the same press does the whole job.
+    offDay = false;
+    const after = await w.send({ type: 'findMissing' });
+    assert.deepEqual([after.state, after.attempts, after.resolved], ['ok', 4, 2]);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(w.store.job.attention, null);
+  });
+});
+
+await TA('worker: a same-name profile that names no company stays out of the CSV, and the cell points to a hand check', async () => {
+  const site = (url) => {
+    const reply = companySite(url);
+    if (reply && reply.doc && personNameIn(queryOf(url)) === 'Rhea Malhotra') {
+      return bingPage([
+        { url: 'https://in.linkedin.com/in/rhea-malhotra-9', title: 'Rhea Malhotra - Managing Director & Chief Executive Officer | LinkedIn', snippet: 'Feb 24, 2015 · For the second consecutive year the company has been ranked #1 globally …' },
+        ...namedResults('Rhea Malhotra')
+      ]);
+    }
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await researchMeridian(w);
+    await w.send({ type: 'findMissing' });
+    const rhea = w.store.job.results[0].people.find(p => p.name === 'Rhea Malhotra');
+    assert.equal(rhea.url, '');
+    assert.deepEqual([rhea.resolveState, rhea.resolveDetail], ['no_match', 'unproven']);
+    assert.match(blankProfileReason(rhea), /A LinkedIn profile with this name was found, but it does not mention this company/);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, '');
+    assert.equal(csvByName(w.store)['Devika Rao'].LINKEDIN_URL, 'https://www.linkedin.com/pub/devika-rao/', 'the others are unaffected');
+  });
+});
+
+await TA('worker: an empty Bing page is reported as that, and is not searched again', async () => {
+  const site = (url) => {
+    const reply = companySite(url);
+    if (reply && reply.doc && personNameIn(queryOf(url)) === 'Arun Nair') return bingPage([]);
+    return reply;
+  };
+  await withWorker({ respond: site }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.equal(res.state, 'ok');
+    const arun = w.store.job.results[0].people.find(p => p.name === 'Arun Nair');
+  assert.deepEqual([arun.resolveState, arun.url], ['empty', '']);
+  assert.match(blankProfileReason(arun), /Bing has no results for it at all/);
+});
+
+// ---- the lookup through a saved search key --------------------------------------
+// The network is stood in for: `searchApi(...)` answers as Serper or Brave do
+// and records what was asked. `companySite` still serves Bing, so a test can
+// see whether the worker went there.
+
+/** A stand-in for one search API. `organicFor(query)` gives the result rows. */
+function searchApi(organicFor, { status = 200, brave = false } = {}) {
+  const fn = async (url, init = {}) => {
+    const q = brave ? (new URL(url).searchParams.get('q') || '') : (JSON.parse(init.body || '{}').q || '');
+    fn.calls.push({ url, method: init.method, headers: init.headers, q });
+    const rows = organicFor(q);
+    const body = brave
+      ? { query: { original: q }, web: { type: 'SearchResults', results: rows.map(r => ({ title: r.title, url: r.link, description: r.snippet })) } }
+      : { searchParameters: { q, type: 'search' }, organic: rows };
+    return new Response(JSON.stringify(fn.status === 200 ? body : { message: 'not allowed' }), { status: fn.status });
+  };
+  fn.calls = [];
+  fn.status = status;
+  return fn;
+}
+const API_PAGES = {
+  'Rhea Malhotra': () => [
+    { title: 'Rhea Malhotra - Chief Financial Officer - Meridian Industries | LinkedIn', link: 'https://in.linkedin.com/in/rhea-malhotra-59446516', snippet: 'Chief Financial Officer at Meridian Industries.' },
+    { title: 'Rhea Malhotra - Executive Accountant at Harry Fashion LLP | LinkedIn', link: 'https://www.linkedin.com/in/rhea-malhotra', snippet: 'Executive Accountant at Harry Fashion LLP.' }
+  ],
+  'Devika Rao': () => [
+    { title: 'Devika Rao - Executive Director, Meridian Industries | LinkedIn', link: 'https://www.linkedin.com/pub/devika-rao/', snippet: '' }
+  ],
+  // A same name at another employer: the strict rule applies to this source too.
+  'Kiran Shah': () => [{ title: 'Kiran Shah - Deloitte Consulting | LinkedIn', link: 'https://in.linkedin.com/in/kiran-shah-9302671', snippet: '' }],
+  // The index holds nothing for this name: an honest empty answer.
+  'Arun Nair': () => []
+};
+const apiNameIn = (q) => Object.keys(API_PAGES).find(n => q === 'site:linkedin.com/in "' + n + '"' ||
+  q.startsWith('site:linkedin.com/in "' + n + '" '));
+const apiFor = (q) => { const n = apiNameIn(q); return n ? API_PAGES[n]() : []; };
+/** Bing in one of its bad moods for every name: results that have nothing to do with them. */
+const limitedSite = (url) => {
+  const reply = companySite(url);
+  return reply && reply.doc && isPersonQuery(queryOf(url)) ? bingPage(WITHOUT_PROFILES) : reply;
+};
+
+await TA('worker: with a search key saved, "Find missing" is answered while Bing is limiting the network', async () => {
+  const api = searchApi(apiFor);
+  await withWorker({ respond: limitedSite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    await researchMeridian(w);
+    const opened = w.opened.length;
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.ok, res.state, res.attempts, res.resolved, res.keyError], [true, 'ok', 4, 2, '']);
+    assert.equal(w.opened.length, opened, 'no page was opened: Bing was not asked');
+    assert.ok(api.calls.length >= 4 && api.calls.length <= 8, 'one or two queries per person: ' + api.calls.length);
+    for (const c of api.calls) {
+      assert.equal(c.url, 'https://google.serper.dev/search');
+      assert.equal(c.method, 'POST');
+      assert.equal(c.headers['X-API-KEY'], 'key-1');
+    }
+    const rows = csvByName(w.store);
+    assert.equal(rows['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'the one at this company, not the same-name stranger');
+    assert.equal(rows['Devika Rao'].LINKEDIN_URL, 'https://www.linkedin.com/pub/devika-rao/');
+    assert.equal(rows['Kiran Shah'].LINKEDIN_URL, '', 'the strict rule applies to this source too');
+    assert.equal(rows['Arun Nair'].LINKEDIN_URL, '', 'nothing indexed');
+    const people = w.store.job.results[0].people;
+    for (const p of people) assert.equal(csvByName(w.store)[p.name].LINKEDIN_URL, linkedinUrlForExport(p.url), p.name);
+    assert.equal(people.find(p => p.name === 'Rhea Malhotra').foundBy, 'serper');
+    assert.equal(people.find(p => p.name === 'Arun Nair').resolveState, 'empty');
+    assert.equal(people.find(p => p.name === 'Kiran Shah').resolveState, 'no_match');
+    // An empty cell says which index was asked — it was not Bing.
+    assert.match(blankProfileReason(people.find(p => p.name === 'Arun Nair')), /Searched for this name through Serper: Serper has no results for it at all/);
+    // Kiran Shah: a same-name profile at another employer, so the cell points to a hand check.
+    assert.match(blankProfileReason(people.find(p => p.name === 'Kiran Shah')),
+      /A LinkedIn profile with this name was found through Serper, but it does not mention this company/);
+    assert.equal(foundByLabel(people.find(p => p.name === 'Rhea Malhotra')), 'Found by a profile search through Serper');
+    assert.match(blankProfileReason({ name: 'A B', resolveState: 'no_match', resolveDetail: 'unproven', searchedBy: 'brave' }),
+      /A LinkedIn profile with this name was found through Brave Search, but it does not mention this company/);
+    assert.equal(w.store.job.attention, null, 'a key that works is not a problem');
+    assert.equal(w.store.job.searchKeyError, null);
+    assert.equal(w.store.job.finding, null, 'the pass is closed');
+  });
+});
+
+await TA('worker: a search key that is not accepted is reported, and Bing is used as before', async () => {
+  const api = searchApi(() => [], { status: 403 });
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'bad-key' }) }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.attempts, res.resolved], ['ok', 4, 2], 'Bing answered as it always did');
+    assert.match(String(res.keyError), /Serper did not accept the key/);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(w.store.job.results[0].people.find(p => p.name === 'Rhea Malhotra').foundBy, 'bing');
+    assert.ok(personQueries(w.opened).length > 0, 'Bing was asked');
+    // Said where the user will see it: under the button, and in the toast.
+    assert.match(String(w.store.job.attention), /^Serper did not accept the key[\s\S]*Bing was used instead\.$/);
+    assert.match(String(w.store.job.searchKeyError), /did not accept the key/);
+    assert.match(findMissingOutcome(res), /^Serper did not accept the key[\s\S]*Bing was used instead\. Looked up 4 people/);
+    assert.match(findMissingNote(findMissingView(w.store.job, 6), w.store.job), /Bing was used instead/);
+  });
+});
+
+await TA('worker: an honest "nothing indexed" from the key is final — Bing is not asked as well', async () => {
+  // Bing happens to know these profiles; the key's answer still stands.
+  const api = searchApi(() => []);
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    await researchMeridian(w);
+    const opened = w.opened.length;
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.attempts, res.resolved, res.keyError], ['ok', 4, 0, '']);
+    assert.equal(w.opened.length, opened, 'no Bing page was opened');
+    assert.ok(w.store.job.results[0].people.every(p => p.resolveState === 'empty'), 'and nobody is written off as "no profile"');
+    assert.equal(w.store.job.attention, null);
+  });
+});
+
+await TA('worker: the Brave Search key answers in its own shape, under the same rule', async () => {
+  const api = searchApi(apiFor, { brave: true });
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ brave: 'token-1' }, { searchProvider: 'brave' }) }, async (w) => {
+    await researchMeridian(w);
+    const opened = w.opened.length;
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.resolved, res.keyError], ['ok', 2, '']);
+    assert.equal(w.opened.length, opened);
+    const call = api.calls[0];
+    assert.equal(new URL(call.url).origin, 'https://api.search.brave.com');
+    assert.equal(call.method, 'GET');
+    assert.equal(call.headers['X-Subscription-Token'], 'token-1');
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    assert.equal(w.store.job.results[0].people.find(p => p.name === 'Rhea Malhotra').foundBy, 'brave');
+  });
+});
+
+await TA('worker: "Bing only" ignores a saved key, and a key fills the lookup inside a run too', async () => {
+  const api = searchApi(apiFor);
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }, { searchProvider: 'bing' }) }, async (w) => {
+    await researchMeridian(w);
+    await w.send({ type: 'findMissing' });
+    assert.equal(api.calls.length, 0, 'the key is not used');
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'Bing found it');
+  });
+  await withWorker({ respond: limitedSite, fetch: api, settings: withKeys({ serper: 'key-1' }, { resolveProfiles: true }) }, async (w) => {
+    const comp = await researchMeridian(w);
+    assert.ok(api.calls.length > 0, 'the lookup ran through the key');
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE, 'although Bing was limiting the network');
+    assert.deepEqual([comp.discovery.resolve.attempts, comp.discovery.resolve.resolved, comp.discovery.resolve.state], [4, 2, 'ok']);
+  });
+});
+
+await TA('worker: a search service that cannot be reached is an error, never "no profile"', async () => {
+  const api = async () => { throw new TypeError('Failed to fetch'); };
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    await researchMeridian(w);
+    const res = await w.send({ type: 'findMissing' });
+    assert.deepEqual([res.state, res.resolved], ['ok', 2], 'Bing answered as before');
+    assert.match(String(res.keyError), /Serper could not be reached/);
+    assert.equal(csvByName(w.store)['Rhea Malhotra'].LINKEDIN_URL, PROFILE);
+    // The verdicts that follow are Bing's own: it was asked for everyone.
+    assert.equal(personQueries(w.opened).length, 6, 'four people, two of them retried with the company');
+    assert.equal(w.store.job.results[0].people.find(p => p.name === 'Arun Nair').resolveState, 'no_match');
+  });
+});
+
+await TA('worker: "Test profile search" asks one real query and reports the answer', async () => {
+  const api = searchApi((q) => q === SEARCH_TEST_QUERY
+    ? [{ title: 'Satya Nadella - Microsoft | LinkedIn', link: 'https://www.linkedin.com/in/satyanadella/' }] : []);
+  await withWorker({ respond: companySite, fetch: api, settings: withKeys({ serper: 'key-1' }) }, async (w) => {
+    const good = await w.send({ type: 'testSearch', provider: 'serper' });
+    assert.deepEqual([good.ok, good.message], [true, 'OK — Serper returned 1 LinkedIn profile for ' + SEARCH_TEST_QUERY]);
+    assert.equal(api.calls.length, 1, 'one query: one free credit');
+    assert.equal(api.calls[0].q, SEARCH_TEST_QUERY);
+    api.status = 429;
+    const limited = await w.send({ type: 'testSearch', provider: 'serper' });
+    assert.deepEqual([limited.ok, limited.error], [false, 'Serper has no free queries left right now.']);
+    // No key for the provider asked about: said plainly, and nothing is sent.
+    api.calls.length = 0;
+    const none = await w.send({ type: 'testSearch', provider: 'brave' });
+    assert.equal(none.ok, false);
+    assert.match(String(none.error), /No Brave Search key saved/);
+    assert.equal(api.calls.length, 0);
+  });
+});
+});
+
+// ---- designation filter: what a job title names --------------------------------
+// One rule feeds the popup, the results page and the workspace. Each test pins
+// a reading a person would give the title, so a change to the rule that reads
+// a deputy as the role itself, or an aide as the executive, fails here.
+const roles = (d) => designationRoles(d).join(' ');
+const eachReads = (list, expected) => { for (const d of list) assert.equal(roles(d), expected, d); };
+
+T('designations: a title names every role it holds', () => {
+  eachReads(['Founder & CEO', 'Co-Founder and CEO'], 'c-level ceo founder');
+  eachReads(['SVP, CTO'], 'c-level cto vp');
+  eachReads(['Whole Time Director & CFO'], 'c-level cfo director');
+  eachReads(['Head of Sales'], 'head');
+  eachReads(['Company Secretary', '', 'Principal Engineer'], 'other');
+  eachReads([null, undefined], 'other');
+});
+
+T('designations: the short forms read as their titles', () => {
+  eachReads(['CTO', 'Chief Technology Officer', 'Chief Technical Officer', 'Chief Technologist', 'Group CTO',
+    'Chief Technology and Digital Officer', 'Chief Technology & Innovation Officer'], 'c-level cto');
+  eachReads(['VP', 'SVP', 'EVP', 'Vice-President', 'Vice President, Sales', 'VP of Engineering'], 'vp');
+  for (const d of ['MD', 'MD & CEO', 'MD, Consumer Business', 'JMD', 'CMD', 'Managing Director & CEO']) {
+    assert.ok(designationRoles(d).includes('md'), d);
+  }
+  eachReads(['CISO', 'Chief Information Security Officer', 'Chief Security Officer'], 'c-level ciso');
+  eachReads(['Chief Information & Security Officer'], 'c-level cio ciso');
+  eachReads(['CIO', 'Chief Information Officer', 'Chief Investment Officer'], 'c-level cio');
+  eachReads(['CAIO', 'CDO', 'Chief Data Officer', 'Chief Digital Officer'], 'c-level cdo');
+  eachReads(['CHRO', 'Chief Human Resources Officer', 'Chief People Officer'], 'c-level chro');
+  eachReads(['CMO'], 'c-level cmo');
+  eachReads(['COO', 'Chief Operations Officer'], 'c-level coo');
+  eachReads(['CFO'], 'c-level cfo');
+});
+
+T('designations: a second-in-command is not at the top of the role', () => {
+  eachReads(['Deputy CTO', 'Deputy CFO', 'Deputy CRO', 'Deputy Chief Technology Officer', 'Assistant Chief Financial Officer',
+    'Assistant Vice President', 'Associate Vice President', 'AVP', 'Associate Director', 'Assistant Director', 'Deputy Director',
+    'Deputy General Manager', 'Assistant General Manager', 'DGM'], 'other');
+  // An acting, interim or shared head is at the top of it.
+  eachReads(['Interim CEO', 'Acting CEO', 'Co-CEO'], 'c-level ceo');
+  eachReads(['Acting CTO'], 'c-level cto');
+  // A role someone has left is not one they hold.
+  eachReads(['Former CEO', 'Ex-CTO', 'Former Managing Director', 'Previous CTO, now advisor'], 'other');
+});
+
+T('designations: a title that supports an executive does not hold their job', () => {
+  eachReads(['Executive Assistant to the CEO', 'Executive Assistant', 'Chief of Staff', 'Chief of Staff to the CEO',
+    "CEO's Office", "Chief of Staff, Founder's Office"], 'other');
+  // …but the job it does name is kept.
+  eachReads(['Strategy Lead, Office of the CEO', "Office Manager, CEO's Office"], 'manager');
+});
+
+T('designations: a chief of a craft or a function is not a chief officer', () => {
+  eachReads(['Chief Engineer', 'Chief Architect', 'Chief Data Scientist', 'Chief Counsel', 'Chief Audit Executive',
+    'Editor-in-Chief', 'Founding Engineer'], 'other');
+  eachReads(['Chief General Manager', 'CGM'], 'gm');
+  eachReads(['Chief Manager'], 'manager');
+  // The other chiefs are C-level, under the entry that does not guess which.
+  // "CPO" is among them: it is as often procurement or people as product.
+  eachReads(['Chief Medical Officer', 'Chief Legal Officer', 'Chief Strategy Officer', 'Chief Compliance Officer',
+    'Chief Growth Officer', 'Chief Customer Officer', 'CPO', 'CCO', 'CRO', 'CSO', 'CLO'], 'c-level other-c');
+  eachReads(['Chief Product Officer'], 'c-level cpo');
+});
+
+T('designations: an owner of a product is not an owner of the company', () => {
+  eachReads(['Product Owner', 'Business Owner, Cards', 'Project Owner'], 'other');
+  eachReads(['Owner', 'Co-Owner', 'Proprietor', 'Managing Partner', 'General Partner', 'Partner'], 'owner');
+  eachReads(['Partner Development Manager', 'Product Manager', 'Portfolio Manager', 'Team Lead'], 'manager');
+  eachReads(['Owner & CEO'], 'c-level ceo owner');
+  eachReads(['General Manager', 'GM', 'GM – Sales', 'General Manager Finance'], 'gm');
+});
+
+T('designations: seats on the board are kept apart from the managers', () => {
+  eachReads(['Independent Director', 'Non-Executive Director', 'Nominee Director', 'Board Member', 'Lead Independent Director',
+    'Non-Executive Director & Chair, Audit Committee'], 'board');
+  eachReads(['Director', 'Executive Director', 'Director of Product', 'Whole-time Director'], 'director');
+  eachReads(['Chairman', 'Chairperson', 'Chair of the Board', 'Chair', 'Co-Chair', 'Non-Executive Chairman'], 'president');
+  eachReads(['President & CEO', 'Chairman & CEO'], 'c-level ceo president');
+  // A vice chairman is not the chairman, and a committee chair not the board's.
+  eachReads(['Vice Chairman', 'Vice Chair', 'Chair, Audit Committee'], 'other');
+  eachReads(['Vice Chairman & Managing Director'], 'md');
+});
+
+T('designations: case, spacing and punctuation change nothing', () => {
+  eachReads(['cTo', '  chief   technology   officer  '], 'c-level cto');
+  eachReads(['Cofounder', 'Co Founder'], 'founder');
+  assert.equal(roleLabel('cto'), 'CTO');
+  assert.equal(roleLabel('c-level'), 'Any C-level');
+  assert.equal(roleLabel('other'), 'Other titles');
+  assert.equal(roleLabel('no-such-role'), '');
+});
+
+T('designations: the list offers only the roles present, with how many name each', () => {
+  const people = [
+    { designation: 'Chief Technology Officer' }, { designation: 'Founder & CEO' },
+    { designation: 'VP of Engineering' }, { designation: 'Company Secretary' }, { designation: '' }
+  ];
+  assert.deepEqual(roleOptions(people), {
+    total: 5,
+    groups: [
+      { id: 'c', label: 'C-level', roles: [
+        { id: 'c-level', label: 'Any C-level', count: 2 }, { id: 'ceo', label: 'CEO', count: 1 }, { id: 'cto', label: 'CTO', count: 1 }] },
+      { id: 'f', label: 'Founders & owners', roles: [{ id: 'founder', label: 'Founder / Co-founder', count: 1 }] },
+      { id: 'l', label: 'Leadership', roles: [{ id: 'vp', label: 'Vice President', count: 1 }] },
+      { id: 'o', label: 'Other', roles: [{ id: 'other', label: 'Other titles', count: 2 }] }
+    ]
+  });
+  // A title that names several roles counts in each, so "Any C-level" (2) is
+  // one founder and one CTO — not a third person.
+  assert.deepEqual(roleOptions([]), { total: 0, groups: [] });
+  assert.deepEqual(roleOptions(null), { total: 0, groups: [] });
+  const ids = roleOptions(people).groups.flatMap(g => g.roles.map(r => r.id));
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+T('designations: a search that is a role finds the role however it is spelled', () => {
+  assert.equal(roleForSearch('CTO'), 'cto');
+  assert.equal(roleForSearch('  chief   technology  officer '), 'cto');
+  assert.equal(roleForSearch('Vice President'), 'vp');
+  assert.equal(roleForSearch('c-suite'), 'c-level');
+  assert.equal(roleForSearch('Sales'), '');
+  assert.equal(roleForSearch(''), '');
+  const acme = { name: 'Acme Corp', industry: 'Software' };
+  const cto = { kind: 'person', comp: acme, p: { name: 'Jane Doe', designation: 'Chief Technology Officer', cat: 'Engineering' } };
+  const vp = { kind: 'person', comp: acme, p: { name: 'José García', designation: 'VP of Engineering', cat: 'Engineering' } };
+  assert.equal(rowMatches(cto, 'all', 'cto', ''), true);
+  assert.equal(rowMatches(vp, 'all', 'cto', ''), false);
+  // A search that is not a role keeps matching letters — name, designation,
+  // company, industry — and nothing else.
+  assert.equal(rowMatches(cto, 'all', 'technology', ''), true);
+  assert.equal(rowMatches(vp, 'all', 'engineering', ''), true);
+  assert.equal(rowMatches(vp, 'all', 'acme', ''), true);
+  assert.equal(rowMatches(cto, 'all', 'marketing', ''), false);
+  assert.equal(rowMatches(cto, 'all', 'lupin', ''), false);
+});
+
+T('designations: the chip, the designation and the search all have to hold', () => {
+  const acme = { name: 'Acme Corp', industry: 'Software' };
+  const cto = { kind: 'person', comp: acme, p: { name: 'Jane Doe', designation: 'CTO', cat: 'Engineering' } };
+  const founder = { kind: 'person', comp: acme, p: { name: 'A B', designation: 'Founder & CEO', cat: 'C-Suite', urlVerified: true } };
+  const review = { kind: 'review', comp: acme, p: null };
+  assert.equal(rowMatches(cto, 'Engineering', '', 'cto'), true);
+  assert.equal(rowMatches(cto, 'Product', '', 'cto'), false);
+  assert.equal(rowMatches(cto, 'Engineering', '', 'founder'), false);
+  assert.equal(rowMatches(founder, 'all', '', 'founder'), true);
+  assert.equal(rowMatches(founder, 'all', '', 'cto'), false);
+  assert.equal(rowMatches(founder, 'all', '', 'c-level'), true);
+  assert.equal(rowMatches(founder, 'C-Suite', 'acme', 'ceo'), true);
+  assert.equal(rowMatches(founder, 'C-Suite', 'lupin', 'ceo'), false);
+  // A designation lists people: a company with nobody to export stays out of it.
+  assert.equal(rowMatches(review, 'all', '', ''), true);
+  assert.equal(rowMatches(review, 'all', '', 'cto'), false);
+  assert.equal(rowMatches(review, 'review', '', ''), true);
+  // The "Unverified" chip and a designation combine.
+  assert.equal(rowMatches(cto, 'unverified', '', 'cto'), true);
+  assert.equal(rowMatches(founder, 'unverified', '', 'ceo'), false);
+  assert.equal(hasRole(cto.p, ''), true);
+  assert.equal(hasRole(null, 'cto'), false);
+});
+
+T('designations: what the table says when the filters leave nobody', () => {
+  assert.equal(filterName('review'), 'Needs review');
+  assert.equal(filterName('unverified'), 'Unverified');
+  assert.equal(filterName('Product'), 'Product');
+  assert.equal(noMatchNote('all', '', ''), 'Nobody to show yet.');
+  assert.equal(noMatchNote('all', 'zoho', ''), 'Nobody matches the search "zoho". To see more, clear the search box.');
+  assert.equal(noMatchNote('Product', '', ''), 'Nobody matches "Product". To see more, choose "All".');
+  assert.equal(noMatchNote('unverified', '', ''), 'Nobody matches "Unverified". To see more, choose "All".');
+  assert.equal(noMatchNote('all', '', 'cto'), 'Nobody matches the designation "CTO". To see more, choose "All designations".');
+  assert.equal(noMatchNote('all', '', 'c-level'), 'Nobody matches the designation "Any C-level". To see more, choose "All designations".');
+  assert.equal(noMatchNote('Product', 'zoho', 'cto'),
+    'Nobody matches "Product", the search "zoho" and the designation "CTO". To see more, choose "All", clear the search box or choose "All designations".');
+  // A company that needs a review is never a row, so that view says how many
+  // there are instead of "nobody matches" — under the chip, or with nothing
+  // else on.
+  assert.equal(noMatchNote('review', '', '', 1),
+    '1 company needs a review before anyone can be exported — Troubleshoot lists each one with its reason.');
+  assert.equal(noMatchNote('all', '', '', 3),
+    '3 companies need a review before anyone can be exported — Troubleshoot lists each one with its reason.');
+  // A search on the full view narrows first: then it is the search that matched nobody.
+  assert.equal(noMatchNote('all', 'zoho', '', 3), 'Nobody matches the search "zoho". To see more, clear the search box.');
+  assert.equal(noMatchNote('review', 'zoho', '', 0),
+    'Nobody matches "Needs review" and the search "zoho". To see more, choose "All" or clear the search box.');
+});
+
+T('role list: the select offers what is present, keeps the chosen role and lets a vanished one go', () => {
+  // The little DOM the builder needs, so the test runs in plain Node.
+  const el = (tag) => {
+    const e = {
+      tag, children: [], value: '', label: '', text: '', classes: new Set(),
+      classList: { toggle(c, on) { if (on) e.classes.add(c); else e.classes.delete(c); } },
+      appendChild(c) { e.children.push(c); return c; },
+      set textContent(v) { if (v === '') e.children = []; else e.text = v; },
+      get textContent() { return e.children.length ? e.children.map(c => c.textContent).join('') : e.text; }
+    };
+    return e;
+  };
+  const oldDocument = globalThis.document;
+  const hadDocument = 'document' in globalThis;
+  globalThis.document = { createElement: el, createDocumentFragment: () => el('#fragment') };
+  try {
+    const people = [{ designation: 'CTO' }, { designation: 'Founder & CEO' }, null];
+    const select = el('select');
+    select.appendChild(el('option')); // the one option the page ships with
+    const shown = () => select.children[0].children.map(g =>
+      g.tag === 'optgroup' ? g.label + ': ' + g.children.map(o => o.textContent).join(' | ') : g.textContent);
+
+    assert.equal(fillRoleSelect(select, people, ''), '');
+    assert.deepEqual(shown(), [
+      'All designations (2)',
+      'C-level: Any C-level (2) | CEO (1) | CTO (1)',
+      'Founders & owners: Founder / Co-founder (1)'
+    ]);
+    assert.equal(select.value, '');
+    assert.equal(select.classes.has('on'), false);
+    // A chosen role stays chosen while someone on screen still names it…
+    assert.equal(fillRoleSelect(select, people, 'cto'), 'cto');
+    assert.equal(select.value, 'cto');
+    assert.equal(select.classes.has('on'), true);
+    // …and is let go when the last person who named it is gone.
+    assert.equal(fillRoleSelect(select, [{ designation: 'Founder & CEO' }], 'cto'), '');
+    assert.equal(select.value, '');
+    assert.equal(select.classes.has('on'), false);
+    // Nobody on screen: nothing to offer, and the list says just that.
+    fillRoleSelect(select, [], '');
+    assert.deepEqual(shown(), ['All designations']);
+    // A missing select is not an error; the page has nothing to fill.
+    assert.equal(fillRoleSelect(null, people, 'ceo'), 'ceo');
+  } finally {
+    if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+  }
 });
 
 // ---- v1.4.1 ESM link check (reproduces Chrome "status code: 15") ----
