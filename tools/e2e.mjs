@@ -725,6 +725,64 @@ try {
     !!leftOut && /1 person is left out/.test(leftOut.text), JSON.stringify(leftOut));
   await popup.shot(join(qaDir, 'e2e-troubleshoot.png'));
   check('popup: Troubleshoot closes with Escape', await popup.eval(closePanel));
+  // ---- the box says what it will research, and what it will leave out ----
+  const inputState = `(() => ({
+    count: document.getElementById('inputCount').textContent,
+    start: document.getElementById('btnStart').textContent.trim(),
+    disabled: document.getElementById('btnStart').disabled,
+    issues: [...document.querySelectorAll('#inputIssues p')].map(p => p.textContent),
+    issuesHidden: document.getElementById('inputIssues').classList.contains('hidden'),
+    advancedOpen: document.getElementById('advancedOptions').open,
+    advancedHolds: ['optMode', 'optProvider', 'optDeepScan', 'optEmails', 'optResolve', 'optFillMissing']
+      .every(id => !!document.getElementById('advancedOptions').querySelector('#' + id)),
+    hint: document.getElementById('startHint').textContent
+  }))()`;
+  const typeList = (text) => `(() => { const ta = document.getElementById('companyInput'); ta.value = ${JSON.stringify(text)};
+    ta.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`;
+  let box = await popup.eval(inputState);
+  check('popup: an empty box leaves the one action disabled, and the depth and provider choices sit inside a closed Advanced section',
+    box.disabled === true && /Start research$/.test(box.start) && box.advancedOpen === false && box.advancedHolds === true &&
+    /Standard .* per company/.test(box.hint) && /Ctrl\+Enter/.test(box.hint), JSON.stringify(box));
+  await popup.eval(typeList('https://www.linkedin.com/company/acme-corp/\nAcme Corp\nhttps://www.linkedin.com/in/jane-doe/\nhttps://www.linkedin.com/company/acme-corp/about/\n3M'));
+  await sleep(150);
+  box = await popup.eval(inputState);
+  check('popup: a mixed list is counted by kind without losing a line — a profile address is a profile, a repeat is named once — and the action is named for both',
+    box.count === '3 companies \u00B7 1 profile' && box.disabled === false && /Research & enrich \u2014 3 companies \u00B7 1 profile$/.test(box.start) &&
+    box.issuesHidden === false && box.issues.length === 1 && /^Line 4 repeats an item/.test(box.issues[0]),
+    JSON.stringify(box));
+  await popup.eval(typeList(''));
+  await sleep(100);
+  box = await popup.eval(inputState);
+  const disclosure = await popup.eval(`(() => { const s = document.querySelector('#advancedOptions > summary');
+    return { focusable: s.tabIndex >= 0, text: s.textContent.replace(/\\s+/g, ' ').trim() }; })()`);
+  check('popup: clearing the box hides the notes and disables the action again; the Advanced disclosure is keyboard-operable and says what it holds',
+    box.issuesHidden === true && box.disabled === true && disclosure.focusable === true &&
+    /Advanced options/.test(disclosure.text) && /depth/.test(disclosure.text), JSON.stringify({ box, disclosure }));
+  // ---- v2.9: person-profile addresses, plain and inside a Markdown table ----
+  await popup.eval(typeList([
+    '| Name | LinkedIn |', '|---|---|',
+    '| [https://www.linkedin.com/in/ronakdesai/](https://www.linkedin.com/in/ronakdesai/ "https://www.linkedin.com/in/ronakdesai/") |',
+    '| [https://www.linkedin.com/in/navnitpandita/](https://www.linkedin.com/in/navnitpandita/ "https://www.linkedin.com/in/navnitpandita/") |',
+    'https://www.linkedin.com/in/ronakdesai/',
+    'https://www.linkedin.com/company/parle-products/'
+  ].join('\n')));
+  await sleep(150);
+  box = await popup.eval(inputState);
+  check('popup: a Markdown table of profile links in a mixed list is counted as 1 company and 2 profiles — the repeat counts once, the table rows are said to be skipped — and the action is named for both',
+    box.count === '1 company \u00B7 2 profiles' && /Research & enrich \u2014 1 company \u00B7 2 profiles$/.test(box.start) &&
+    box.disabled === false && box.issues.length === 2 &&
+    box.issues.some(t => /Lines 1, 2 are table rows without a link/.test(t)) && box.issues.some(t => /^Line 5 repeats an item/.test(t)),
+    JSON.stringify(box));
+  await popup.eval(typeList('https://www.linkedin.com/in/ronakdesai/\nwww.linkedin.com/in/navnitpandita'));
+  await sleep(150);
+  box = await popup.eval(inputState);
+  check('popup: a list of only profile addresses is counted as profiles and the one action says Enrich',
+    box.count === '2 profiles' && /Enrich 2 profiles$/.test(box.start) && box.issuesHidden === true && box.disabled === false,
+    JSON.stringify(box));
+  await popup.eval(typeList(''));
+  await sleep(100);
+
+
 
   await popup.eval(HOOKS);
   await popup.eval(click('btnDlCsv'));

@@ -25,7 +25,7 @@ import {
 import { classifyDesignation, seniorityBonus } from './lib/rank.js';
 import { aiResearch, aiTestKey } from './lib/ai.js';
 import { hunterDomainSearch } from './lib/hunter.js';
-import { extractBingResults, extractLinkedInCompany, extractOfficialLeadership } from './lib/extract.js';
+import { extractBingResults, extractLinkedInCompany, extractOfficialLeadership, readProfilePageState } from './lib/extract.js';
 import { extractPageLeads } from './content.js';
 import { normalizeRecord, linkedinSearchQueries, pickProfileResult, resultMentionsName, unprovenProfile } from './lib/records.js';
 import { SEARCH_PROVIDERS, SEARCH_TEST_QUERY, activeSearchProvider, searchRequest, readSearchAnswer, searchTestOutcome } from './lib/search.js';
@@ -46,7 +46,9 @@ const S = {
   tabLI: null,
   tabOfficial: null,
   lastActiveTab: null,
-  heartbeat: null
+  heartbeat: null,
+  profileWalls: 0,
+  profileStop: false
 };
 
 function persist() {
@@ -259,6 +261,7 @@ async function readLinkedInCompany(slug) {
       await sleep(1800);                                          // late render — re-extract
     }
     if (last && last.found) best = last;
+    else if (last && last.authwall) best.authwall = true;   // a wall on every form of the page is reported as one
     if (best.found && (best.industry || best.size || best.hq || best.website)) return best;
     // name-only or walled → fall through and try the other URL form
   }
@@ -867,6 +870,8 @@ async function researchCompany(item, idx) {
     S.job.results.push(comp);
   }
   comp.discovery = makeDiscovery();
+  comp.ambiguous = null;
+  comp.linkedinState = 'none';
   comp.outcome = '';
   comp.reviewReason = '';
   comp.reviewDetail = '';
@@ -911,7 +916,7 @@ async function researchCompany(item, idx) {
           if (slug.toLowerCase() === 'company' || slug.toLowerCase().startsWith('page')) continue;
           const loose = looseResolveMatch(r.title || '', r.snippet || '', slug, comp.name);
           if (loose <= 0) continue;
-          candidates.push({ slug: slug, score: loose * 10 + slugScore(slug, comp.name) });
+          candidates.push({ slug: slug, loose: loose, score: loose * 10 + slugScore(slug, comp.name) });
         }
       };
       const addResolve = async (query) => {
@@ -928,28 +933,54 @@ async function researchCompany(item, idx) {
       if (!candidates.length) await addResolve(comp.name + ' linkedin company page');
       if (candidates.length) {
         candidates.sort((a, b) => b.score - a.score); // stable — ties keep SERP order
-        comp.slug = candidates[0].slug;
-        comp.url = 'https://www.linkedin.com/company/' + candidates[0].slug + '/';
+        // Two different pages whose own title or snippet carries the typed
+        // name are two plausible companies. Picking one silently could
+        // research the wrong organisation, so the name is left unresolved and
+        // the result asks for the company's LinkedIn URL.
+        const strong = [];
+        for (const c of candidates) {
+          if (c.loose === 2 && !strong.some(s => s.slug.toLowerCase() === c.slug.toLowerCase())) strong.push(c);
+        }
+        if (strong.length >= 2) {
+          comp.ambiguous = strong.slice(0, 3).map(c => c.slug);
+        } else {
+          comp.slug = candidates[0].slug;
+          comp.url = 'https://www.linkedin.com/company/' + candidates[0].slug + '/';
+        }
       }
+      comp.discovery.ambiguous = comp.ambiguous || null;
     }
   }
 
   // ---- 2. deep scan the LinkedIn company page ------------------------------
+  // The page reached must be the company asked for: its address after any
+  // redirect, or its own name, has to agree with the request. Otherwise
+  // nothing from that page is kept, and the result says so (linkedinState).
   let liData = null;
-  if (SETTINGS.deepScan && comp.slug) {
-    if (preScan && preScan.slug === comp.slug && preScan.data && preScan.data.found) {
-      liData = preScan.data; // facts were already captured while resolving
-    } else {
-      liData = await readLinkedInCompany(comp.slug);
-    }
+  const requestedSlug = comp.slug;
+  const requestedName = comp.name;
+  comp.linkedinState = requestedSlug ? (SETTINGS.deepScan ? 'not-found' : 'skipped') : 'none';
+  if (SETTINGS.deepScan && requestedSlug) {
+    liData = (preScan && preScan.slug === requestedSlug && preScan.data && preScan.data.found)
+      ? preScan.data // facts were already captured while resolving
+      : await readLinkedInCompany(requestedSlug);
     if (liData && !liData.authwall && liData.found) {
-      if (liData.name && liData.name.length > 1 && overlapTokens(liData.name, companyName()) > 0) comp.name = liData.name;
-      if (liData.industry) comp.industry = liData.industry;
-      if (liData.size) comp.size = liData.size;
-      if (liData.hq) comp.hq = liData.hq;
-      if (liData.website) { comp.website = liData.website; comp.websiteSource = 'linkedin'; }
-      comp.factSource = 'linkedin';
+      const finalSlug = liData.url ? slugFromUrl(liData.url) : null;
+      const samePage = !finalSlug || finalSlug.toLowerCase() === String(requestedSlug).toLowerCase();
+      const sameName = !!(liData.name && liData.name.length > 1 && overlapTokens(liData.name, requestedName) > 0);
+      if (samePage || sameName) {
+        comp.linkedinState = 'ok';
+        if (sameName) comp.name = liData.name;
+        if (liData.industry) comp.industry = liData.industry;
+        if (liData.size) comp.size = liData.size;
+        if (liData.hq) comp.hq = liData.hq;
+        if (liData.website) { comp.website = liData.website; comp.websiteSource = 'linkedin'; }
+        comp.factSource = 'linkedin';
+      } else {
+        comp.linkedinState = 'mismatch';
+      }
     } else if (liData && liData.authwall) {
+      comp.linkedinState = 'authwall';
       comp.factSource = 'none'; // fall back to AI/SERP facts
     }
   }
@@ -969,7 +1000,10 @@ async function researchCompany(item, idx) {
   }
 
   let serp = [];
-  const allowPartial = (item.type === 'name' && !comp.slug);
+  // A name that fits several LinkedIn pages is matched strictly — the typed
+  // name is the only identity it has, so evidence must name it in full. A name
+  // that resolved to nothing keeps the recall-friendly partial match.
+  const allowPartial = (item.type === 'name' && !comp.slug && !comp.ambiguous);
   const queries = buildQueries({ type: item.type, name: companyName(), slug: item.slug });
   for (const q of queries) {
     const res = await search(q);
@@ -1131,6 +1165,221 @@ async function researchCompany(item, idx) {
   await persist();
 }
 
+// ------------------------------------------------- person profiles ----
+// A pasted person-profile address is the one value the user supplied, so it is
+// kept exactly (in canonical form) whatever LinkedIn does. The page is read only
+// through the browser the user is signed into; a sign-in wall, a security check
+// or a missing page leaves every other cell blank and says so. After two walls
+// in a row the remaining profiles of the run are not opened: LinkedIn is not
+// answering, and more requests would only risk a limit.
+
+/** Profiles in a row that may hit a LinkedIn wall before the rest wait for one. */
+const PROFILE_WALL_LIMIT = 2;
+
+async function readProfilePage(url) {
+  const tabId = await ensureTab('li', url);
+  await waitForTabLoad(tabId, 28000);
+  await sleep(1400);
+  const probe = async (func) => {
+    try {
+      const frames = await chrome.scripting.executeScript({ target: { tabId }, func });
+      return frames && frames[0] && frames[0].result;
+    } catch (e) { return null; }
+  };
+  const state = await probe(readProfilePageState);
+  if (!state) return { state: 'unreadable' };
+  if (state.state !== 'ok') return { state: state.state };
+  // The page reached must be the profile asked for; a redirect to another
+  // profile is not this person.
+  if (linkedinUrlForExport(state.url || url) !== url) return { state: 'mismatch' };
+  const page = await probe(extractPageLeads);
+  if (!page || !Array.isArray(page.rows) || !page.rows.length) return { state: 'unreadable' };
+  return { state: 'ok', row: page.rows[0] || {} };
+}
+
+function profileWallMessage(state) {
+  const what = state === 'captcha' ? 'asked for a security check' : 'asked you to sign in';
+  return 'LinkedIn ' + what + ' before showing profiles, so the remaining profile rows keep their addresses and ' +
+    'nothing else. Open any LinkedIn profile in this browser while signed in, finish any check, then Refresh all ' +
+    'to read them.';
+}
+
+/**
+ * Enrich one supplied profile address: one record, one row, the address as
+ * given. The person's name, title and company come from the profile page; the
+ * company's facts only from a LinkedIn page that fits the company name alone
+ * (or a company page supplied on the same line), never from a guess.
+ */
+async function researchProfile(item) {
+  // On retry the existing record is updated in place; a profile never gets a second row.
+  let comp = S.job.results.find(c => c.type === 'profile' && c.url === item.url);
+  if (!comp) {
+    comp = {
+      id: item.id, input: item.input, type: 'profile', slug: item.path || null, url: item.url,
+      name: '', industry: '', size: '', hq: '', website: '', websiteSource: '', country: '',
+      factSource: 'none', aiDropped: 0, people: [], status: 'working', error: '', finishedAt: null,
+      discovery: makeDiscovery(), outcome: '', reviewReason: '', reviewDetail: '',
+      profileState: '', companyAmbiguous: null, linkedinState: 'none'
+    };
+    S.job.results.push(comp);
+  }
+  comp.status = 'working';
+  comp.error = '';
+  comp.discovery = makeDiscovery();
+  comp.companyAmbiguous = null;
+  comp.linkedinState = 'none';
+  const person = {
+    name: '', designation: '', url: item.url, handle: linkedinHandle(item.url),
+    urlVerified: false, linkedinSource: 'supplied',
+    currentEmployer: 'profile', source: 'linkedin-profile', sourceType: 'profile',
+    confidence: 0, cat: 'Other', pri: 5, score: 0, profileState: ''
+  };
+  comp.people = [person];
+  await persist();
+
+  // One bounded company lookup through the shared search tab; a Bing check
+  // pauses the whole queue as it does for companies, and the pump then
+  // re-queues this profile — the record above is updated in place, never doubled.
+  const search = async (query) => {
+    try {
+      const out = await bingSearch(query);
+      recordSearch(comp.discovery, out.meta);
+      return out.results;
+    } catch (e) {
+      const code = String(e && e.code || 'bing-extractor-error');
+      comp.discovery.sourceStates[code] = (comp.discovery.sourceStates[code] || 0) + 1;
+      comp.error = String(e && e.message || e).slice(0, 200);
+      await persist();
+      throw e;
+    }
+  };
+
+  // ---- 1. the profile page --------------------------------------------------
+  if (S.profileStop) {
+    person.profileState = 'blocked';
+  } else {
+    const read = await readProfilePage(item.url);
+    if (read.state === 'ok') {
+      S.profileWalls = 0;
+      const name = cell([read.row.firstName, read.row.lastName].filter(Boolean).join(' ')).slice(0, 120);
+      if (name) {
+        person.name = name;
+        person.designation = cell(read.row.designation).slice(0, 120);
+        person.confidence = 0.8;
+        // The company the profile itself names for the current role.
+        comp.name = cell(read.row.company).slice(0, 120);
+        person.profileState = 'read';
+      } else {
+        person.profileState = 'unreadable';
+      }
+    } else if (read.state === 'unreadable' || read.state === 'mismatch') {
+      person.profileState = read.state;
+    } else {
+      person.profileState = read.state;           // authwall | captcha | not-found
+      S.profileWalls = (S.profileWalls || 0) + 1;
+      if (S.profileWalls >= PROFILE_WALL_LIMIT && !S.profileStop) {
+        S.profileStop = true;
+        S.job.attention = profileWallMessage(read.state);
+        notify('ls-profile', 'LinkedIn profiles paused', S.job.attention);
+      }
+    }
+  }
+  comp.profileState = person.profileState;
+  await persist();
+
+  // ---- 2. the current company's facts, with evidence only --------------------
+  let serp = [];
+  if (person.profileState === 'read' && comp.name) {
+    let slug = item.companyUrl ? slugFromUrl(item.companyUrl) : null;
+    if (!slug) {
+      // One bounded search. The page is read only when exactly one strong
+      // candidate fits the company name; several plausible pages leave the
+      // facts blank and the result asks for the company page.
+      serp = await search('"' + stripQuotes(comp.name) + '" site:linkedin.com/company');
+      const strong = [];
+      for (const r of serp) {
+        const s = slugFromUrl(r.url);
+        if (!s || s.toLowerCase() === 'company' || s.toLowerCase().startsWith('page')) continue;
+        if (looseResolveMatch(r.title || '', r.snippet || '', s, comp.name) === 2 &&
+            !strong.some(c => c.toLowerCase() === s.toLowerCase())) strong.push(s);
+      }
+      if (strong.length === 1) slug = strong[0];
+      else if (strong.length >= 2) comp.companyAmbiguous = strong.slice(0, 3);
+      if (!comp.website) {
+        const web = inferWebsiteFromSerp(serp, comp.name);
+        if (web) { comp.website = web.url; comp.websiteSource = 'search'; }
+      }
+    }
+    if (slug) {
+      const liData = await readLinkedInCompany(slug);
+      if (liData && !liData.authwall && liData.found) {
+        const finalSlug = liData.url ? slugFromUrl(liData.url) : null;
+        const samePage = !finalSlug || finalSlug.toLowerCase() === String(slug).toLowerCase();
+        const sameName = !!(liData.name && liData.name.length > 1 && overlapTokens(liData.name, comp.name) > 0);
+        // A company page the user put on the line is their own identification of
+        // the company; one found by search must also carry the company's name.
+        if (samePage && (item.companyUrl || sameName)) {
+          comp.linkedinState = 'ok';
+          if (liData.name && liData.name.length > 1) comp.name = liData.name;
+          if (liData.industry) comp.industry = liData.industry;
+          if (liData.size) comp.size = liData.size;
+          if (liData.hq) comp.hq = liData.hq;
+          if (liData.website) { comp.website = liData.website; comp.websiteSource = 'linkedin'; }
+          comp.factSource = 'linkedin';
+        } else {
+          comp.linkedinState = 'mismatch';
+        }
+      } else if (liData && liData.authwall) {
+        comp.linkedinState = 'authwall';
+      } else {
+        comp.linkedinState = 'not-found';
+      }
+    }
+  }
+
+  // ---- 3. finish: the row is the address plus whatever was evidenced ----------
+  if (!comp.size) {
+    for (const r of serp) {
+      const s = extractSizeFromText((r.title || '') + ' ' + (r.snippet || ''));
+      if (s) { comp.size = s; if (comp.factSource === 'none') comp.factSource = 'search'; break; }
+    }
+  }
+  if (!comp.country && comp.hq) comp.country = countryFromHq(comp.hq);
+  if (!comp.country && serp.length) {
+    const fromSerp = countryFromSerp(serp, comp.name);
+    if (fromSerp) { comp.country = fromSerp; if (comp.factSource === 'none') comp.factSource = 'search'; }
+  }
+  const domain = domainFromWebsite(comp.website);
+  let hunterData = null;
+  if (SETTINGS.includeEmails !== false && domain && SETTINGS.keys && SETTINGS.keys.hunter) {
+    hunterData = await hunterLookup(domain, SETTINGS.keys.hunter);
+  }
+  comp.people = finalizePeople(comp.people, domain, SETTINGS.includeEmails !== false, hunterData);
+  const state = person.profileState;
+  comp.outcome = state === 'read' ? (comp.name ? 'profile_read' : 'profile_no_company') : 'profile_' + state;
+  const text = PROFILE_OUTCOME_TEXT[comp.outcome] || 'The profile could not be read';
+  comp.reviewReason = text;
+  comp.reviewDetail = comp.outcome === 'profile_read' || comp.outcome === 'profile_no_company'
+    ? '' : 'The row keeps the LinkedIn address you supplied; every other cell is left blank rather than guessed.';
+  comp.status = 'done';
+  comp.finishedAt = Date.now();
+  S.job.doneCount += 1;
+  S.job.perCompanyMs = S.job.startedAt ?
+    Math.round((Date.now() - S.job.startedAt) / Math.max(1, S.job.doneCount)) : 0;
+  await persist();
+}
+
+const PROFILE_OUTCOME_TEXT = {
+  profile_read: 'Profile read; company facts from its LinkedIn page',
+  profile_no_company: 'Profile read; no company page could be confirmed for its company, so those cells are blank',
+  profile_authwall: 'LinkedIn asked you to sign in before showing this profile',
+  profile_captcha: 'LinkedIn asked for a security check before showing this profile',
+  'profile_not-found': 'LinkedIn has no profile at this address',
+  profile_mismatch: 'LinkedIn opened a different profile at this address',
+  profile_unreadable: 'The profile page loaded but named nobody',
+  profile_blocked: 'LinkedIn had already asked for a sign-in or a check, so this profile was not opened'
+};
+
 // ------------------------------------------------------------- the pump ----
 
 async function pump() {
@@ -1147,7 +1396,8 @@ async function pump() {
         item.startedAt = Date.now();
         await persist();
         try {
-          await researchCompany(item, S.job.cursor);
+          if (item.type === 'profile') await researchProfile(item);
+          else await researchCompany(item, S.job.cursor);
           if (S.runId !== myRun) break; // superseded mid-research — leave state to the new run
           item.status = 'done';
         } catch (e) {
@@ -1632,6 +1882,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const items = (msg.items || []).map((it, i) => ({
           id: 'c' + Date.now() + '_' + i,
           type: it.type, slug: it.slug || null, name: it.name || null,
+          url: it.url || null, companyUrl: it.companyUrl || null,
           input: it.input, status: 'queued', error: ''
         }));
         // merge with any leftover queued items, keep existing results
@@ -1642,6 +1893,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         S.job.running = true;
         S.job.paused = false;
         S.resolveStop = false;
+        S.profileStop = false;
+        S.profileWalls = 0;
         S.job.attention = null;
         S.job.searchKeyError = null;
         S.job.startedAt = Date.now();
@@ -1661,6 +1914,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         S.job.paused = false;
         S.job.attention = null;
         S.resolveStop = false;
+        S.profileStop = false;
+        S.profileWalls = 0;
         // companies that were mid-flight (or aborted) when paused go back to queued
         const cur = S.job.queue[S.job.cursor];
         if (cur && cur.status === 'working') cur.status = 'queued';

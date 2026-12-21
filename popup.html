@@ -47,45 +47,47 @@
         <h2>1 · Companies to research</h2>
         <span id="inputCount" class="count-badge">0</span>
       </div>
-      <textarea id="companyInput" rows="7"
-        placeholder="Paste one per line:&#10;https://www.linkedin.com/company/acme-corp/&#10;Acme Corp&#10;Globex - https://www.linkedin.com/company/globex/"></textarea>
+      <textarea id="companyInput" rows="7" aria-describedby="inputHelp inputIssues startHint"
+        placeholder="Paste one item per line:&#10;https://www.linkedin.com/company/acme-corp/&#10;Acme Corp&#10;https://www.linkedin.com/in/jane-doe/&#10;A Markdown table of LinkedIn links works too."></textarea>
+      <p class="hint input-help" id="inputHelp">One item per line — a company name, a LinkedIn company page, or a person’s profile address (linkedin.com/in/…), plain or copied from a Markdown table. Companies are researched for decision-makers; profiles are enriched. Repeats count once.</p>
+      <div id="inputIssues" class="input-issues hidden" role="status" aria-live="polite"></div>
       <div class="input-toolbar">
         <button id="btnAddCurrent" class="btn ghost small">＋ Add current LinkedIn page</button>
         <button id="btnSample" class="btn ghost small">Sample</button>
         <button id="btnClearInput" class="btn ghost small">Clear</button>
       </div>
 
-      <div class="card-head mt">
-        <h2>2 · Options</h2>
-      </div>
-      <div class="options-grid">
-        <label class="opt">
-          <span>Scan depth</span>
-          <select id="optMode">
-            <option value="quick">Quick — 1 search / company</option>
-            <option value="standard" selected>Standard — 2 searches / company</option>
-            <option value="deep">Deep — 4 searches / company</option>
-          </select>
-        </label>
-        <label class="opt">
-          <span>AI enrichment</span>
-          <select id="optProvider">
-            <option value="none">None (Bing only)</option>
-            <option value="groq" selected>Groq (free key)</option>
-            <option value="gemini">Gemini (free key, web-grounded)</option>
-            <option value="openrouter">OpenRouter (free models)</option>
-            <option value="custom">Custom OpenAI-compatible</option>
-          </select>
-        </label>
-      </div>
-      <div class="switches">
-        <label class="switch"><input type="checkbox" id="optDeepScan" checked><span class="track"></span><span>Read LinkedIn pages for verified company facts</span></label>
-        <label class="switch"><input type="checkbox" id="optEmails" checked><span class="track"></span><span>Include estimated emails (pattern-based, flagged unverified)</span></label>
-        <label class="switch"><input type="checkbox" id="optResolve"><span class="track"></span><span>Fill missing LinkedIn URLs during research (paced search, adds ~2 s per person)</span></label>
-        <label class="switch"><input type="checkbox" id="optFillMissing"><span class="track"></span><span>Fill empty cells with “Not Found” (off = blank)</span></label>
-      </div>
-      <button id="btnStart" class="btn primary big">▶&nbsp; Start research</button>
-      <p class="hint" id="startHint">Standard mode ≈ 15–25 s per company. Keep this Chrome window open.</p>
+      <details class="advanced" id="advancedOptions">
+        <summary>Advanced options <span class="adv-note" id="advNote">Standard depth · AI enrichment off</span></summary>
+        <div class="options-grid">
+          <label class="opt">
+            <span>Scan depth</span>
+            <select id="optMode">
+              <option value="quick">Quick — 1 search / company</option>
+              <option value="standard" selected>Standard — 2 searches / company</option>
+              <option value="deep">Deep — 4 searches / company</option>
+            </select>
+          </label>
+          <label class="opt">
+            <span>AI enrichment</span>
+            <select id="optProvider">
+              <option value="none">None (Bing only)</option>
+              <option value="groq" selected>Groq (free key)</option>
+              <option value="gemini">Gemini (free key, web-grounded)</option>
+              <option value="openrouter">OpenRouter (free models)</option>
+              <option value="custom">Custom OpenAI-compatible</option>
+            </select>
+          </label>
+        </div>
+        <div class="switches">
+          <label class="switch"><input type="checkbox" id="optDeepScan" checked><span class="track"></span><span>Read LinkedIn pages for verified company facts</span></label>
+          <label class="switch"><input type="checkbox" id="optEmails" checked><span class="track"></span><span>Include estimated emails (pattern-based, flagged unverified)</span></label>
+          <label class="switch"><input type="checkbox" id="optResolve"><span class="track"></span><span>Fill missing LinkedIn URLs during research (paced search, adds ~2 s per person)</span></label>
+          <label class="switch"><input type="checkbox" id="optFillMissing"><span class="track"></span><span>Fill empty cells with “Not Found” (off = blank)</span></label>
+        </div>
+      </details>
+      <button id="btnStart" class="btn primary big" aria-describedby="startHint">▶&nbsp; Start research</button>
+      <p class="hint" id="startHint">Standard ≈ 15–25 s per company · Ctrl+Enter starts. Keep this browser window open.</p>
     </section>
 
     <!-- ============ PROGRESS CARD ============ -->
@@ -123,6 +125,7 @@
         <h2>Results</h2>
         <span id="resSummary" class="count-badge">0 people</span>
       </div>
+      <ul id="resNotice" class="notice-list hidden" aria-live="polite"></ul>
       <div class="filter-row" id="filterRow">
         <button class="chip active" data-f="all">All</button>
         <button class="chip" data-f="C-Suite">C-Suite</button>

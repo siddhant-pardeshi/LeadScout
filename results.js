@@ -4,7 +4,7 @@
 // with each cell reading the way the file does. It shares its row order and
 // its cell values with the exporter, so the page cannot drift from the file.
 
-import { DEFAULT_SETTINGS, buildCSV, exportRowCount, splitProspectName, exportablePeople, CRM_EXPORT_HEADERS,
+import { DEFAULT_SETTINGS, companyNotices, buildCSV, exportRowCount, splitProspectName, exportablePeople, CRM_EXPORT_HEADERS,
   linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
@@ -167,6 +167,7 @@ function reviewDisplay(comp, pastOnly) {
     source_blocked: ['SOURCE BLOCKED', 'Company website blocked automated access'],
     source_error: ['SOURCE ERROR', 'Company website pages could not be read'],
     search_error: ['SEARCH ERROR', 'Search results could not be read'],
+    ambiguous: ['REVIEW', 'Several LinkedIn pages match this name — paste the company\'s LinkedIn URL to pin it'],
     no_profile_results: ['NO PROFILES', 'No matching LinkedIn profiles were returned by Bing'],
     candidates_rejected: ['REVIEW', 'Profile candidates did not pass company/current-role checks'],
     no_public_match: ['REVIEW', 'No evidence-backed decision-maker was found']
@@ -243,6 +244,8 @@ function render(force) {
     peopleCount + ' people · ' + verifiedCount + ' verified · ' +
     compCount + ' companies' + status;
   renderFindMissing();
+  renderNotices();
+  updateExportLabel();
   // The designation list is built from everyone on screen; a role that nobody
   // on screen names any more is let go here.
   ui.role = fillRoleSelect($('resRole'), rows.map(r => r.p), ui.role);
@@ -320,6 +323,32 @@ function render(force) {
   $('truncateNote').textContent = visible.length > capped.length
     ? ('Showing ' + capped.length + ' of ' + visible.length + ' rows — refine filters or export for the full set.')
     : '';
+}
+
+/** Identity and LinkedIn-page notes for the companies on screen — never a silent gap. */
+function renderNotices() {
+  const list = $('resNotice');
+  if (!list) return;
+  const notes = companyNotices((job && job.results) || []);
+  list.replaceChildren(...notes.map(text => {
+    const li = document.createElement('li');
+    li.textContent = text;
+    return li;
+  }));
+  list.classList.toggle('hidden', !notes.length);
+}
+
+/** The export button says what the file will hold: every accepted person, or only the rows in view. */
+function updateExportLabel() {
+  const btn = $('btnDlCsv');
+  if (!btn) return;
+  const filtering = (ui.filter !== 'all') || !!ui.search || !!ui.role;
+  const n = exportRowCount(filteredExportComps());
+  btn.textContent = '\u2B07\u00A0 Download CSV \u2014 ' +
+    (filtering ? n + (n === 1 ? ' person' : ' people') + ' in view (filters applied)' : 'all ' + n + ' people');
+  btn.title = filtering
+    ? 'The file follows the filter, the search and the designation chosen — clear them to export everyone'
+    : 'The file holds every accepted person in the ten CRM columns';
 }
 
 function startPolling() {
@@ -490,7 +519,8 @@ function reloadExtension() {
 /** Queue the given companies again by sending the worker their original input. */
 function requeue(list) {
   return sendMsgRetry({ type: 'start', items: list.map(q => ({
-    type: q.type, slug: q.slug, name: q.name, input: q.input, status: 'queued', error: ''
+    type: q.type, slug: q.slug, name: q.name, input: q.input,
+    url: q.url || null, companyUrl: q.companyUrl || null, status: 'queued', error: ''
   })) }).then(() => { startPolling(); return true; });
 }
 
