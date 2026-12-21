@@ -1,0 +1,171 @@
+OPENCLAW IMPLEMENTATION BRIEF
+LeadScout Chrome Extension: simplify the interface, improve accuracy and reliability, and reduce perceived latency
+
+ROLE AND EXPECTATION
+
+Act as a senior Manifest V3 Chrome extension engineer, product designer, reliability engineer, and hands-on QA tester. Work directly in the existing LeadScout repository. Inspect the actual code and current UI before changing anything. Implement the improvements, run the appropriate checks, fix regressions, and finish with a concise report of changes, checks, and remaining limitations. Do not return only a plan or a list of recommendations.
+
+PROJECT CONTEXT
+
+This is a no-build, vanilla JavaScript Manifest V3 browser extension. The key files are:
+- manifest.json: permissions, service worker, popup and side panel registration.
+- background.js: research queue, company search/page research, LinkedIn and company-site readers, state persistence, retries and recovery.
+- popup.html / popup.css / popup.js: primary input, research controls, progress, results, settings and exports.
+- sidepanel.html / sidepanel.css / sidepanel.js: current-page extraction, editable CRM rows and missing-profile resolution.
+- results.html / results.js: full-page results and exports.
+- content.js: extraction from pages the user can view.
+- lib/: parsing, evidence validation, ranking, search, AI, records, role selection, diagnostics and related pure logic.
+- tools/test.mjs: existing deterministic logic and background tests.
+- tools/e2e.ps1: existing real-browser checks when the supported local browser/test setup is available.
+- README.md: product behavior and the current CSV contract.
+
+The existing company workflow accepts plain company names and LinkedIn company URLs. Extend it to also accept a batch of LinkedIn person-profile URLs (including URLs pasted from Markdown tables or Markdown links), then export one CRM row per valid unique profile. The exported CRM CSV has exactly ten columns, in this exact order:
+PROSPECT_FIRST_NAME,PROSPECT_LAST_NAME,DESIGNATION,EMAIL_ID,COMPANY_NAME,COMPANY_SIZE,COUNTRY,INDUSTRY_TYPE,WEBSITE_NAME,LINKEDIN_URL
+
+Treat the actual source and tests as authoritative if a comment or this brief disagrees. Preserve valid existing functionality unless there is a concrete defect or a clear simplification that does not remove a useful core capability.
+
+PRIMARY PRODUCT GOAL
+
+Make the extension easy to understand and operate for someone who wants to paste company names/company LinkedIn URLs to find decision-makers, or paste LinkedIn person-profile URLs to enrich those specific people, review the results, and export one dependable CSV. The same company must never receive people or facts belonging to another company, and a profile URL must never be confused with a company URL. Use evidence, validate identity, and leave unsupported fields blank. Do not make up a name, role, email, company fact, website, or person profile URL to make the output look complete.
+
+Make the first-use path feel simple:
+1. Paste one item per line: a plain company name, a LinkedIn company URL, or a LinkedIn person-profile URL. Accept a mix and detect each line safely.
+2. Show the detected item counts and any invalid lines, then press one clearly named primary action to research or enrich.
+3. See useful progress and results as they arrive.
+4. Review and download the ten-column CSV.
+
+Keep necessary settings and advanced tools available, but put infrequently used choices behind a clear Settings or Advanced area. Do not expose provider/model/API tuning, search pacing, placeholder behavior, or every optional toggle in the main flow unless evidence shows it is needed for the normal task. Avoid removing the side panel, extraction, result filters, queue controls, diagnostics, or key support solely to reduce visual density. Reorganize them so a first-time user sees the next useful action and the most important status first. Do not add a second competing workflow or a feature without a tested user need.
+
+REQUIRED BEHAVIOR: COMPANY NAME INPUT
+
+- Accept ordinary names with punctuation, accents, apostrophes, ampersands, legal suffixes, and non-English characters.
+- Trim whitespace and deduplicate equivalent repeated inputs without corrupting the user-visible company name.
+- Keep each company isolated throughout search, candidate extraction, enrichment, row rendering, and export.
+- Resolve a name to a company using multiple relevant signals when available: company domain, company LinkedIn page, exact/near-exact organization name, location or industry, and first-party pages. Do not accept a candidate merely because the person's name or company name appears somewhere in a broad result.
+- When several organizations plausibly match a name, do not silently choose the first. Show a concise, actionable ambiguity/review state and let the user supply a LinkedIn company URL or otherwise disambiguate.
+- Explain a no-result or partial-result state in plain language. An empty result must not appear to be a successful complete scan.
+
+REQUIRED BEHAVIOR: LINKEDIN COMPANY URL INPUT
+
+- Reliably recognize canonical company URLs and reasonable variants such as http/https, www, regional LinkedIn hostnames, trailing slashes, query parameters, and common company subpaths. Parse and normalize safely without losing the company identity. Never treat a person URL (/in/ or /pub/) as a company input.
+- Validate hostname and path structurally. Reject lookalike domains, malformed URLs, unsupported LinkedIn pages, javascript/data schemes, and unrelated URLs with a clear per-line message. Never use a URL's slug as proof of company facts or people.
+- Retain a canonical company URL/identifier when useful, but prefer verified page metadata or reliable evidence for the display company name. Do not let URL formatting differences create duplicate jobs.
+- For a user-provided LinkedIn company URL, use the exact company page as a strong identity signal. Confirm that the page reached is the requested company, and do not fall back to another company's data if LinkedIn redirects, blocks access, opens a login/consent page, or fails to load.
+- Handle LinkedIn page navigation and dynamic rendering safely: wait for the correct navigation/document and relevant content with bounded timeouts; do not read a stale previous tab document; cope with SPA updates; guard against missing nodes and content-script injection races. If the expected company page cannot be read, preserve any independently supported results, label the LinkedIn portion unavailable, and explain how the user can open the company page while signed in and retry.
+- Do not bypass login, CAPTCHA, rate limits, access controls, or other protections. Do not collect passwords, session cookies, or hidden account data. Use only information available to the user in ordinary browser access and respect applicable platform terms and browser policies. A user-visible block must produce a useful message, never a silent success or endless retry.
+
+REQUIRED BEHAVIOR: LINKEDIN PERSON-PROFILE URL BATCH INPUT
+
+Add a supported input path for a list of LinkedIn person-profile URLs. This is a core workflow, not an invalid variant of company input. It must coexist with the existing company-name and company-URL workflows.
+
+- Accept one profile URL per line, a plain copied URL, or a Markdown table / Markdown link such as `| [https://www.linkedin.com/in/example/](https://www.linkedin.com/in/example/ "https://www.linkedin.com/in/example/") |`. Extract the actual URL from Markdown link destination syntax, ignore table borders and link-title text, and do not create a duplicate from the link label plus destination.
+- Accept canonical `/in/{slug}` profile URLs and only the `/pub/` forms that the existing validator can safely support. Normalize supported www/regional hostnames, trailing slashes, and tracking/query parameters into one stable identity. Preserve the original URL for display if useful, but use the canonical URL for dedupe and output.
+- Reject LinkedIn company pages, LinkedIn search pages, malformed URLs, lookalike domains, unrelated URLs, and unsafe schemes with an understandable per-line message. Do not accept a URL merely because the text contains `linkedin.com`.
+- Auto-detect each input line as a company name, company URL, person profile URL, or invalid item. Show the counts/types before the run. Mixed batches must be processed safely with the correct pipeline for each line; a person profile must never be sent through company-slug parsing or become a company record. If mixed operation would make progress confusing, offer a clearly labeled mode choice while retaining the original input, rather than silently dropping or reinterpreting lines.
+- In person-profile mode, create at most one person record per canonical profile URL. Use the supplied profile URL as the authoritative seed for that person's LINKEDIN_URL cell; it is already user-supplied and must not be replaced with a guessed URL. Fetch/read profile data only through permitted, user-visible browser access or supported search sources. Use bounded navigation waits and clear access-denied/login/consent/CAPTCHA/rate-limit states. Never attempt to evade LinkedIn restrictions or scrape hidden/private account data.
+- Extract the person's first name, last name, current designation, and current company only when supported by page content or a reliable source. Treat prior roles as history, not current employment. If multiple current roles are shown, preserve the relevant published title accurately and avoid attaching unrelated companies to the row.
+- Populate COMPANY_NAME, COMPANY_SIZE, COUNTRY, INDUSTRY_TYPE, and WEBSITE_NAME only after identifying the correct current company and finding evidence for each field. Use first-party/company sources or reliable public results. A profile's former employer, a similarly named company, or an inferred domain is not sufficient evidence. Keep unknown fields blank rather than inventing or inserting diagnostic text.
+- EMAIL_ID remains blank unless the existing allowed email workflow produces it with its correct verified/estimated status. Do not manufacture an address from a guessed name/domain pattern and present it as verified.
+- If a valid supplied profile URL cannot be read, retain the known canonical LINKEDIN_URL and show the failure in the UI. Export one row for that valid input with the available known URL and blank unsupported fields, unless the user removes it. The UI must make clear that the other cells could not be verified. Never fabricate a person's name or company just to fill the row.
+- Keep batch results isolated and deterministic. A failure for one profile must not stop or contaminate other profiles. Deduplicate repeated, differently formatted URLs that resolve to the same canonical profile.
+
+Regression fixtures: include parser-only tests for the following user-provided example URLs. Do not make live profile requests as part of deterministic tests:
+
+https://www.linkedin.com/in/sanjay-joshi-parle-products/
+https://www.linkedin.com/in/ronakdesai/
+https://www.linkedin.com/in/navnitpandita/
+https://www.linkedin.com/in/sangalrahul/
+https://www.linkedin.com/in/yoginder/
+https://www.linkedin.com/in/shivinder-pratap-singh-593155a/
+https://www.linkedin.com/in/manas-mehra/
+https://www.linkedin.com/in/swastika-johorey-2251228/
+https://www.linkedin.com/in/siddharth-shanker-v-46bbb92b/
+https://www.linkedin.com/in/rahulpuri1/
+
+Test them both as plain lines and embedded as Markdown table links. Verify that every valid unique URL is retained once, the parser produces a person-profile input type, company URLs are not misclassified, and the resulting CSV has the exact ten-column header and ten cells per row. Fixtures must not assert profile names or employment facts that are not captured from deterministic test data.
+
+EVIDENCE AND OUTPUT CORRECTNESS
+
+- Every prospect row must be supported by evidence associating the person, current role, and the researched company. Evidence may come from reliable search results, the company's own public pages, or content the user can view. Keep source URL/type internally where the current architecture supports it so failures can be diagnosed.
+- Current role claims need careful treatment. Exclude or mark uncertain former, future, ambiguous, or weakly attributed roles for review. Never convert an AI suggestion into verified evidence. AI may structure or rank supplied evidence, but cannot invent people or facts and cannot override local validation.
+- A discovered person LinkedIn URL is valid only if it is a real person profile URL (/in/ or supported /pub/) and evidence ties that profile to the same person and company. A structurally valid URL explicitly supplied by the user is a known input value and may populate LINKEDIN_URL even if the page is inaccessible; do not treat the inaccessible page as evidence for any other field. Never output a company page as a person URL. Normalize tracking parameters and host variants consistently. Do not fabricate profile slugs.
+- Email estimates must remain explicitly unverified. Do not call a pattern-estimated address verified. If a reliable verification service is unavailable or returns uncertain status, preserve the uncertainty or leave it blank.
+- Company size, country, industry and website must be grounded in a source for the correct company. Do not infer from a URL slug or a similarly named organization. Keep unknowns blank by default.
+- Maintain the exact ten-column CSV contract, order, quoting, Unicode handling, newline behavior, and equivalence between displayed rows and exported rows. Do not add status or troubleshooting text to CRM cells. Do not export notice rows as people. Preserve correct quoting for commas, quotes, tabs, and line breaks so columns cannot shift.
+- Check for duplicate people using stable identity signals (canonical profile URL, then other safe evidence) without merging distinct people who share a name. Preserve deterministic ordering where relevant.
+
+INTERFACE SIMPLIFICATION
+
+- Make the popup usable at Chrome's actual popup size and at keyboard-only / screen-reader use. Use concise labels, readable contrast, visible focus, meaningful button names, status text, and sensible disabled/loading states. Avoid tiny icon-only controls where an accessible name or nearby label is needed.
+- The initial state should show the input, concise examples of company names, company URLs, person-profile URLs, and Markdown-table pastes, a detected-item count, and one primary action. Clearly explain that mixed input is accepted. Let Ctrl+Enter work if it already does and keep it discoverable without clutter.
+- Validate each line before starting; identify invalid items and duplicates without discarding valid companies or profiles. Do not clear input or existing results until the user understands what will happen.
+- During a run show current company, queue progress, success/partial/failed counts, and an understandable estimate only when enough data exists. Make Pause/Resume/Stop and retry actions clear. A progress percentage must not claim completion while tasks are pending.
+- Show partial results incrementally where safe. Make an explicit distinction between “no people found”, “could not access source”, “search was blocked”, “some facts are missing”, and “research is still running”. Offer a next action, such as retry, open LinkedIn, inspect details, or export supported rows.
+- Keep filtering and search behavior consistent across popup, full results and side panel where those views expose them. Make it clear whether export follows current filters or includes all accepted rows; keep behavior consistent and accurately labeled.
+- Put provider API keys and advanced research settings behind Settings. Keep keys masked, avoid logging or exposing them in errors, and clearly state which optional service receives a request. Do not add analytics or transmit the input list to a new service.
+- Audit every setting and control: retain it if needed for accuracy, access, reliability or a common task; otherwise move it to Advanced or remove it only after checking all code paths and README claims. Do not add settings that are mainly developer knobs to the normal user flow.
+- Keep the side panel's page extraction, editing, missing-profile resolution and CSV export usable. Preserve clear empty/error states and safe confirmation for destructive clear actions.
+
+LATENCY AND RESPONSIVENESS
+
+“Zero latency” is not technically achievable for research that depends on network services, LinkedIn rendering, browser scheduling, rate limits, or third-party APIs. Optimize measured responsiveness and perceived speed without weakening evidence or causing more blocking/rate-limit errors. Never promise zero latency in UI copy or documentation.
+
+- Keep every UI interaction responsive: show loading/progress immediately, avoid long synchronous work on the UI thread, batch DOM updates, and debounce only high-frequency typing/filter operations.
+- Start background work promptly and persist recoverable queue state. Avoid unnecessary repeated searches, repeated parsing, duplicate page loads, and duplicate API calls. Reuse safe cached results with a documented, bounded freshness policy and a way to refresh; do not reuse stale identity or role claims as current facts without revalidation.
+- Use bounded concurrency only where independent tasks are safe. Respect provider quotas and LinkedIn/search protections; keep paced requests and backoff for rate limits. Do not parallelize in a way that mixes company state or creates extra tabs that confuse the user.
+- Add finite timeouts, cancellation/stop propagation, and retries only for transient failures. Do not retry deterministic invalid input, authentication blocks, CAPTCHAs, or permanent authorization failures endlessly. Ensure a retry cannot append duplicate rows or corrupt queue progress.
+- Avoid waiting for optional AI or profile enrichment before showing already supported results. Clearly mark enrichment as pending/optional when applicable.
+- Measure cold and warm paths separately. Report concrete timings and test conditions; state where external service latency prevents guarantees. A reasonable target is immediate visual feedback for local actions and no avoidable UI freeze, with network research reported honestly as variable.
+
+RELIABILITY, SECURITY AND PRIVACY
+
+- Audit service-worker lifecycle behavior, alarm/heartbeat logic, storage writes, race conditions, tab cleanup, navigation waiters, message listeners, and recovery after worker/browser restart. Keep job state consistent if the popup closes or a tab navigates.
+- Make errors actionable and non-sensitive: identify the stage and company, offer retry where valid, and never include API keys, authorization headers, cookies, or full sensitive provider response bodies in logs or diagnostics.
+- Handle offline state, DNS/network failure, provider 401/403/429/5xx, malformed JSON, empty response, unsupported page, login/consent/captcha, missing permission, and browser API failures. Preserve good rows from other companies when one fails.
+- Review manifest permissions and host permissions for least privilege. Reduce broad permissions only when the required input/company-site, search, extraction, and user-triggered workflows still work. Use optional host permissions or a clear permission request when appropriate. Explain any permission needed at the point of use. Do not silently broaden permissions.
+- Treat scraped page text and AI/provider output as untrusted data. Use safe DOM APIs (textContent, not unsanitized innerHTML), validate URL schemes/hosts, and prevent prompt injection in page excerpts from changing program behavior. Validate all external data before storage or export.
+- Store user settings and rows only as needed. Do not introduce analytics, telemetry, remote logging, or new data collection. Keep API key handling and local persistence behavior aligned with the current privacy claims; update those claims if implementation changes.
+
+IMPLEMENTATION METHOD
+
+1. Inspect the repository, git status, README, manifest, main UI, background flow, parsing/verification/export modules, and existing checks. Do not overwrite unrelated uncommitted user work.
+2. Establish the current contract and reproduce/locate the relevant failure points before editing. Prefer small, coherent changes that reuse the existing architecture rather than rewriting the extension.
+3. Implement the simple first-run UX and reliability fixes end to end. Keep shared parsing and validation rules in the appropriate shared module so popup, background, side panel and exports do not disagree.
+4. Add or update focused regression coverage for each behavior changed. Use the existing test style and fixtures. Include tests for the failure that motivated each fix; do not weaken/remove an existing assertion just to pass.
+5. Run existing logic checks (README documents `node tools/test.mjs`) and diagnostics (`node tools/diag_linkcheck.mjs`) when available. Run the real-browser check (`powershell -ExecutionPolicy Bypass -File tools\e2e.ps1`) if the supported test browser is present. If a check cannot run, state exactly why and do not claim it passed.
+6. Manually inspect the popup and side-panel behavior when a browser is available. Exercise a plain name, canonical LinkedIn company URL, URL variants, plain profile URL list, Markdown-table profile links, mixed input, invalid input, duplicate URLs, ambiguous company name, blocked/unavailable LinkedIn page, partial results, pause/resume, retry, export and keyboard navigation. Use fictional/test data or safe public fixtures. Do not make high-volume live requests to LinkedIn or third-party services as a test.
+7. Review the final diff for unintended permission expansion, leaked keys, stale documentation, changed CSV columns, broken accessibility, duplicate event listeners, races, and unsupported claims.
+
+ACCEPTANCE CHECKLIST
+
+Input and identity:
+- A plain company name is accepted and results stay assigned to that company.
+- A valid LinkedIn company URL works in canonical and common variant forms and remains tied to the requested page/company.
+- A batch of valid LinkedIn person-profile URLs, including the sample forms in this brief and URLs pasted inside Markdown tables, is parsed as person inputs and produces one row per unique canonical profile.
+- For a valid supplied profile URL whose page cannot be accessed, the known URL is retained in LINKEDIN_URL, unsupported fields remain blank, and the UI reports the access limitation.
+- Mixed name/URL batches work, duplicate inputs do not create duplicate jobs, and one malformed line does not silently discard other valid lines.
+- Company URLs and person-profile URLs follow the correct independent pipeline. A LinkedIn search URL, lookalike domain, unrelated URL, malformed URL and ambiguous organization produce clear handling rather than a false match.
+- A LinkedIn login/consent/captcha/rate-limit/timeout condition is reported accurately and does not hang, silently pass, or contaminate another company's results.
+
+Evidence and exports:
+- No unsupported person or company facts are fabricated; uncertain cases are blank or visibly flagged for review.
+- No cross-company candidate contamination occurs, and a company page never appears in the person's LINKEDIN_URL column.
+- The CSV header remains exactly the ten specified columns; exported rows match accepted/displayed rows and special characters cannot shift columns.
+- A profile batch exports exactly ten cells per accepted profile row; no status, error explanation, Markdown delimiter, or table link title is written into CRM cells.
+- Existing filtering, editing, deduplication, queue recovery and optional feature behavior remain correct after the UI reorganization.
+
+Usability and performance:
+- A first-time user can identify how to enter company names, company URLs, or person-profile URLs and start research without navigating advanced settings.
+- Progress and partial/failure states are understandable; controls remain responsive, keyboard operable, and accessible.
+- There is no avoidable UI blocking or repeated work. Network latency, provider limits and LinkedIn access restrictions are accurately represented, not hidden behind a false “instant” promise.
+- Errors offer a practical next step, do not leak secrets, and do not erase already successful company results.
+
+FINAL RESPONSE FORMAT
+
+After implementation, summarize:
+1. What changed for the user and where (file names).
+2. How name and LinkedIn URL input are validated and kept isolated.
+3. Which checks were run and their actual outcomes; distinguish automated checks from manual browser checks.
+4. Any remaining limitations, especially third-party latency/access restrictions or checks that could not run.
+
+Be concise but specific. Do not claim “perfect”, “error-free”, or “zero latency”; report evidence and measurable behavior instead.
