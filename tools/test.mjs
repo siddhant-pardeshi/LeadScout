@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
-  DEFAULT_SETTINGS, parseInputs, slugFromUrl, titleCaseSlug, decodeBingUrl, parseProfileTitle,
+  DEFAULT_SETTINGS, parseInputs, parseCompanyInput, describeInputIssues, readCompanyUrl, companyNotices, inputSummary, slugFromUrl, titleCaseSlug, decodeBingUrl, parseProfileTitle,
   linkedinHandle, companyMatch, companyMatchPartial, domainFromWebsite, emailFor,
   buildCSV, exportRowCount, splitProspectName, CRM_EXPORT_HEADERS, sortPeople, extractSizeFromText, overlapTokens, kebabName, slugScore,
   looseResolveMatch, roleCurrency, matchHunterEmail, cell, exportCell, nameEvidence,
@@ -85,6 +85,200 @@ T('slugFromUrl variants', () => {
   assert.equal(slugFromUrl('https://example.com/x'), null);
   assert.equal(slugFromUrl(''), null);
 });
+
+// ---- v2.8 input: a name keeps its characters, and every refused line says why ----
+T('parseInputs: a name that starts with a digit or a hyphen keeps every character', () => {
+  const items = parseInputs('3M\n7-Eleven\n20th Century Fox\n1Password\n- Acme Corp\n* - Bullet Co\n2) Globex\n12. Initech');
+  assert.deepEqual(items.map(i => i.name),
+    ['3M', '7-Eleven', '20th Century Fox', '1Password', 'Acme Corp', 'Bullet Co', 'Globex', 'Initech']);
+});
+
+T('parseCompanyInput: another LinkedIn page, a look-alike host, another site and a script link are refused with their reasons; a person profile is a profile item', () => {
+  const parsed = parseCompanyInput([
+    'https://www.linkedin.com/in/satya-nadella/',
+    'https://www.linkedin.com/school/stanford-university/',
+    'https://www.linkedin.com.evil.com/company/acme/',
+    'https://acme.com/about',
+    'javascript:alert(1)',
+    'https://www.linkedin.com/company/acme-corp/',
+    'Acme Industries'
+  ].join('\n'));
+  assert.equal(parsed.items.length, 3, JSON.stringify(parsed.items));
+  assert.deepEqual(parsed.items.map(i => i.type), ['profile', 'url', 'name']);
+  assert.equal(parsed.items[0].url, 'https://www.linkedin.com/in/satya-nadella/');
+  assert.deepEqual(parsed.invalid.map(i => i.line), [2, 3, 4, 5]);
+  assert.match(parsed.invalid[0].reason, /not a company page \(\/school\/\)/);
+  assert.match(parsed.invalid[1].reason, /look-alike address \(www\.linkedin\.com\.evil\.com\)/);
+  assert.match(parsed.invalid[2].reason, /another site \(acme\.com\)/);
+  assert.match(parsed.invalid[3].reason, /"javascript:" link/);
+  const notes = describeInputIssues(parsed);
+  assert.equal(notes.length, 4);
+  assert.match(notes[0], /^Line 2 is a LinkedIn page that is not a company page .*: “https:\/\/www\.linkedin\.com\/school\/stanford-university\/”\.$/);
+});
+
+T('parseCompanyInput: every form of one company address is one item, and each repeat says which line was kept', () => {
+  const parsed = parseCompanyInput([
+    'http://in.linkedin.com/company/acme/about/?trk=public_profile#x',
+    'www.linkedin.com/company/acme/',
+    'Acme Corp - https://linkedin.com/company/acme',
+    'linkedin.com/company/acme/',
+    'https://www.linkedin.com/company/other/'
+  ].join('\n'));
+  assert.equal(parsed.items.length, 2);
+  assert.equal(parsed.items[0].slug, 'acme');
+  assert.equal(parsed.items[0].input, 'https://www.linkedin.com/company/acme/');
+  assert.equal(parsed.items[1].slug, 'other');
+  assert.deepEqual(parsed.duplicates.map(d => d.line), [2, 3, 4]);
+  assert.equal(parsed.duplicates[0].kept, 'http://in.linkedin.com/company/acme/about/?trk=public_profile#x');
+  assert.deepEqual(describeInputIssues(parsed), ['Lines 2, 3, 4 repeat items already in the list — each is researched once.']);
+});
+
+T('parseCompanyInput: a bare domain is a company name; one name in two Unicode forms is one company', () => {
+  const parsed = parseCompanyInput('northwindlabs.io\nCafé Ltd\nCafe\u0301  Ltd\nCafe Ltd');
+  assert.deepEqual(parsed.items.map(i => i.name), ['northwindlabs.io', 'Café Ltd', 'Cafe Ltd']);
+  assert.equal(parsed.duplicates.length, 1);
+  assert.equal(parsed.invalid.length, 0);
+});
+
+T('readCompanyUrl / slugFromUrl: an address inside another site, or on a look-alike host, is not a company page', () => {
+  assert.equal(slugFromUrl('https://evil.com/r?u=https://www.linkedin.com/company/acme/'), null);
+  assert.equal(slugFromUrl('https://linkedin.com.evil.com/company/acme/'), null);
+  assert.equal(slugFromUrl('https://www.linkedin.com/company/acme-corp/'), 'acme-corp');
+  assert.equal(readCompanyUrl('https://www.linkedin.com/in/jane-doe/').kind, 'person');
+  assert.equal(readCompanyUrl('https://www.linkedin.com/company/acme?trk=x').slug, 'acme');
+  assert.equal(readCompanyUrl('Acme Corp'), null);
+  assert.equal(readCompanyUrl('www.acme.com').kind, 'not-linkedin');
+});
+
+T('classifyOutcome: a name that fits several pages is its own outcome — after a blocked search, before the rest', () => {
+  const d = { ambiguous: ['acme-corp', 'acme-corp-india'], queryCount: 1, rawResultCount: 3, profileResultCount: 0 };
+  assert.equal(classifyOutcome(0, d).outcome, 'ambiguous');
+  assert.match(classifyOutcome(0, d).reason, /Several LinkedIn pages match this name \(acme-corp, acme-corp-india\)/);
+  assert.equal(classifyOutcome(2, d).outcome, 'people_found');
+  assert.equal(classifyOutcome(0, { ...d, sourceStates: { captcha: 1 } }).outcome, 'search_blocked');
+  assert.equal(classifyOutcome(0, { ...d, ambiguous: null }).outcome, 'no_profile_results');
+});
+
+T('companyNotices: an unresolved name, a redirected page and a sign-in wall are each said in plain words', () => {
+  const notes = companyNotices([
+    { status: 'done', name: 'Acme', ambiguous: ['acme-corp', 'acme-india'] },
+    { status: 'done', name: 'Globex', linkedinState: 'mismatch' },
+    { status: 'done', name: 'Initech', linkedinState: 'authwall' },
+    { status: 'done', name: 'Umbrella', linkedinState: 'not-found' },
+    { status: 'done', name: 'Stark', linkedinState: 'ok' },
+    { status: 'working', name: 'Wayne', linkedinState: 'authwall' }
+  ]);
+  assert.equal(notes.length, 4);
+  assert.match(notes[0], /^Several LinkedIn pages match “Acme” \(acme-corp, acme-india\)/);
+  assert.match(notes[1], /^LinkedIn opened a different page for “Globex”, so its facts were not used/);
+  assert.match(notes[2], /^LinkedIn asked you to sign in before showing “Initech”/);
+  assert.match(notes[3], /^The LinkedIn page for “Umbrella” could not be read/);
+  assert.deepEqual(companyNotices([]), []);
+});
+// ---- v2.9: a batch of LinkedIn person-profile addresses, plain or in a Markdown table ----
+const PROFILE_FIXTURES = [
+  'https://www.linkedin.com/in/sanjay-joshi-parle-products/',
+  'https://www.linkedin.com/in/ronakdesai/',
+  'https://www.linkedin.com/in/navnitpandita/',
+  'https://www.linkedin.com/in/sangalrahul/',
+  'https://www.linkedin.com/in/yoginder/',
+  'https://www.linkedin.com/in/shivinder-pratap-singh-593155a/',
+  'https://www.linkedin.com/in/manas-mehra/',
+  'https://www.linkedin.com/in/swastika-johorey-2251228/',
+  'https://www.linkedin.com/in/siddharth-shanker-v-46bbb92b/',
+  'https://www.linkedin.com/in/rahulpuri1/'
+];
+const PROFILE_TABLE = ['| Name | LinkedIn |', '|---|---|',
+  ...PROFILE_FIXTURES.map(u => '| [' + u + '](' + u + ' "' + u + '") |')].join('\n');
+
+T('profile batch: the brief\'s ten addresses, as plain lines, are ten person inputs with canonical addresses', () => {
+  const parsed = parseCompanyInput(PROFILE_FIXTURES.join('\n'));
+  assert.equal(parsed.items.length, 10);
+  assert.ok(parsed.items.every(i => i.type === 'profile'), JSON.stringify(parsed.items.map(i => i.type)));
+  assert.deepEqual(parsed.items.map(i => i.url), PROFILE_FIXTURES);
+  assert.equal(parsed.invalid.length + parsed.duplicates.length + parsed.skipped.length, 0);
+  assert.deepEqual(inputSummary(parsed), { companies: 0, profiles: 10 });
+  assert.deepEqual(describeInputIssues(parsed), []);
+});
+
+T('profile batch: the same addresses pasted as a Markdown table with link titles are the same ten inputs; the table rows are skipped', () => {
+  const parsed = parseCompanyInput(PROFILE_TABLE);
+  assert.deepEqual(parsed.items.map(i => i.url), PROFILE_FIXTURES);
+  assert.ok(parsed.items.every(i => i.type === 'profile' && i.companyUrl === null));
+  assert.deepEqual(parsed.skipped.map(s => s.line), [1, 2]);
+  assert.equal(parsed.invalid.length, 0);
+  assert.deepEqual(describeInputIssues(parsed), ['Lines 1, 2 are table rows without a link — skipped.']);
+});
+
+T('profile batch: variants of one address are one person; listings, search pages and look-alikes are refused; a company page stays a company', () => {
+  const parsed = parseCompanyInput([
+    'https://in.linkedin.com/in/ronakdesai?trk=public_profile_browsemap',
+    'https://www.linkedin.com/in/ronakdesai/',
+    'www.linkedin.com/in/ronakdesai/details/experience/',
+    'https://www.linkedin.com/pub/dir/Jane/Doe',
+    'https://www.linkedin.com/search/results/people/?keywords=ronak',
+    'https://www.linkedin.com.evil.com/in/ronakdesai/',
+    'https://www.linkedin.com/company/parle-products/'
+  ].join('\n'));
+  assert.equal(parsed.items.length, 2);
+  assert.equal(parsed.items[0].type, 'profile');
+  assert.equal(parsed.items[0].url, 'https://www.linkedin.com/in/ronakdesai/');
+  assert.equal(parsed.items[0].path, 'in/ronakdesai');
+  assert.equal(parsed.items[1].type, 'url');
+  assert.equal(parsed.items[1].slug, 'parle-products');
+  assert.deepEqual(parsed.duplicates.map(d => d.line), [2, 3]);
+  assert.deepEqual(parsed.invalid.map(i => i.line), [4, 5, 6]);
+  assert.match(parsed.invalid[0].reason, /not a person's profile \(\/pub\/dir\/\)/);
+  assert.match(parsed.invalid[1].reason, /not a company page \(\/search\/\)/);
+  assert.match(parsed.invalid[2].reason, /look-alike/);
+  assert.deepEqual(inputSummary(parsed), { companies: 1, profiles: 1 });
+});
+
+T('profile batch: a Markdown row with a person link and a company link keeps the company page as a hint only', () => {
+  const parsed = parseCompanyInput('| [Jane Doe](https://www.linkedin.com/in/jane-doe/ "Jane") | [Acme](https://www.linkedin.com/company/acme-corp/) |');
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].type, 'profile');
+  assert.equal(parsed.items[0].companyUrl, 'https://www.linkedin.com/company/acme-corp/');
+  assert.equal(parsed.items[0].input.slice(0, 1), '|', 'the original line is kept for display');
+  assert.deepEqual(describeInputIssues(parsed), []);
+  const angled = parseCompanyInput('[Jane](<https://www.linkedin.com/in/jane-doe/>)');
+  assert.equal(angled.items[0].url, 'https://www.linkedin.com/in/jane-doe/');
+});
+
+T('profile batch: a row with two profile addresses yields the first and says so', () => {
+  const parsed = parseCompanyInput('| [a](https://www.linkedin.com/in/jane-doe/) | [b](https://www.linkedin.com/in/john-roe/) |');
+  assert.deepEqual(parsed.items.map(i => i.url), ['https://www.linkedin.com/in/jane-doe/']);
+  assert.deepEqual(parsed.skipped.map(s => s.reason), ['extra-profile']);
+  assert.match(describeInputIssues(parsed)[0], /more than one profile address/);
+});
+
+T('profile batch: an unread profile exports one ten-cell row — the address, and blank cells that hold no Markdown or status text', () => {
+  const comp = {
+    id: 'p1', type: 'profile', status: 'done', name: '', url: PROFILE_FIXTURES[0], profileState: 'authwall',
+    people: [{ name: '', designation: '', url: PROFILE_FIXTURES[0], currentEmployer: 'profile', sourceType: 'profile' }],
+    reviewReason: 'LinkedIn asked you to sign in'
+  };
+  const table = readCsv(buildCSV([comp]));
+  assert.equal(table[0].join(','), CRM_EXPORT_HEADERS.join(','));
+  assert.equal(table.length, 2);
+  assert.equal(table[1].length, 10);
+  assert.deepEqual(table[1].slice(0, 9), ['', '', '', '', '', '', '', '', '']);
+  assert.equal(table[1][9], PROFILE_FIXTURES[0]);
+  assert.equal(exportRowCount([comp]), 1);
+});
+
+T('companyNotices: an unread profile is reported with its address and what to do; a read one is not', () => {
+  const notes = companyNotices([
+    { status: 'done', type: 'profile', url: PROFILE_FIXTURES[1], profileState: 'captcha', name: '' },
+    { status: 'done', type: 'profile', url: PROFILE_FIXTURES[2], profileState: 'read', name: 'Parle Products', people: [{ name: 'X' }] },
+    { status: 'working', type: 'profile', url: PROFILE_FIXTURES[3], profileState: 'authwall', name: '' }
+  ]);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /^LinkedIn asked for a security check before showing this profile \(https:\/\/www\.linkedin\.com\/in\/ronakdesai\/\)/);
+  assert.match(notes[0], /Refresh all/);
+});
+
+
 
 T('titleCaseSlug', () => {
   assert.equal(titleCaseSlug('postman-platform'), 'Postman Platform');
@@ -1503,6 +1697,34 @@ T('diagnose: people left out as possibly-past roles are named as a count', () =>
   assert.equal(findingOf(diagnose(withResults([acme()])), 'past-roles'), null);
 });
 
+T('diagnose: a name that fits several LinkedIn pages is listed with the way to pin it', () => {
+  const f = withResults([
+    acme(),
+    company('Acme', [], { outcome: 'ambiguous', ambiguous: ['acme-corp', 'acme-india'], reviewReason: 'Several LinkedIn pages match this name' })
+  ]);
+  const amb = findingOf(diagnose(f), 'ambiguous');
+  assert.equal(amb.level, 'warn');
+  assert.match(amb.title, /1 name fits several LinkedIn pages/);
+  assert.match(amb.detail, /Acme \(acme-corp, acme-india\)/);
+  assert.match(amb.detail, /Paste the company's LinkedIn URL/);
+  assert.equal(amb.fix, 'start-research');
+  // Nothing to report once every name resolved to one page.
+  assert.equal(findingOf(diagnose(withResults([acme()])), 'ambiguous'), null);
+});
+
+T('diagnose: profiles LinkedIn would not show are listed as address-only rows, with the way to read them', () => {
+  const f = withResults([company('https://www.linkedin.com/in/a/', [], {
+    type: 'profile', url: 'https://www.linkedin.com/in/a/', profileState: 'authwall',
+    reviewReason: 'LinkedIn asked you to sign in before showing this profile'
+  })]);
+  const p = findingOf(diagnose(f), 'profiles');
+  assert.equal(p.level, 'warn');
+  assert.match(p.title, /1 profile keeps only the address you supplied/);
+  assert.match(p.detail, /https:\/\/www\.linkedin\.com\/in\/a\/ — LinkedIn asked you to sign in/);
+  assert.equal(p.fix, 'refresh-all');
+  assert.equal(findingOf(diagnose(withResults([acme()])), 'profiles'), null);
+});
+
 T('diagnose: everyone in view flagged as a past role is a failure, never a silent empty file', () => {
   const c = company('Acme Corp', [person('Old Hand', { currentEmployer: 'review-past' })]);
   const f = withResults([c]);
@@ -2435,7 +2657,9 @@ async function startWorker({ respond, settings, job, fetch: fakeFetch }) {
       const hadLocation = Object.prototype.hasOwnProperty.call(globalThis, 'location');
       const oldLocation = globalThis.location;
       globalThis.document = reply.doc;
-      globalThis.location = { href: url };
+      // Where the page "is": the real extractors read hostname and pathname too.
+      const here = new URL(reply.finalUrl || url);
+      globalThis.location = { href: here.href, hostname: here.hostname, pathname: here.pathname };
       try { return [{ result: func() }]; } finally {
         if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
         if (hadLocation) globalThis.location = oldLocation; else delete globalThis.location;
@@ -3009,6 +3233,250 @@ await TA('worker: "Test profile search" asks one real query and reports the answ
     assert.equal(api.calls.length, 0);
   });
 });
+});
+
+
+// ---- v2.8: a pasted company URL is confirmed before a single fact is used ----
+// The page LinkedIn opens for an address is read only when it is the company
+// asked for: the same address after any redirect, or its own name.
+const LI_OTHER = {
+  ...LI_COMPANY, name: 'Other Ventures', industry: 'Venture Capital', size: '51-200 employees',
+  hq: 'Bengaluru, Karnataka, India', website: 'https://www.other.example/',
+  url: 'https://www.linkedin.com/company/other-ventures/'
+};
+const urlSite = (li) => (url) => {
+  if (/bing\.com\/search\?/.test(url)) return bingPage(WITHOUT_PROFILES);
+  if (/linkedin\.com\/company\//.test(url)) return { data: li };
+  return null;
+};
+const plainSettings = { deepScan: true, provider: 'none', aiAssist: false, includeEmails: false };
+
+await TA('worker: a pasted company URL whose LinkedIn page is another company keeps none of that page\'s facts', async () => {
+  await withWorker({ respond: urlSite(LI_OTHER), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [{ type: 'url', slug: 'acme-corp', name: null, input: 'https://www.linkedin.com/company/acme-corp/' }] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.status, 'done', comp.error);
+    assert.equal(comp.linkedinState, 'mismatch');
+    assert.equal(comp.name, 'Acme Corp');
+    assert.equal(comp.industry, '');
+    assert.equal(comp.size, '');
+    assert.equal(comp.website, '');
+    assert.equal(comp.factSource, 'none');
+  });
+});
+
+await TA('worker: a pasted company URL whose page is the requested company is read in full', async () => {
+  await withWorker({ respond: urlSite({ ...LI_COMPANY, url: 'https://www.linkedin.com/company/meridian-industries-group/about/' }), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [{ type: 'url', slug: 'meridian-industries-group', name: null, input: 'https://www.linkedin.com/company/meridian-industries-group/' }] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.status, 'done', comp.error);
+    assert.equal(comp.linkedinState, 'ok');
+    assert.equal(comp.name, 'Meridian Industries');
+    assert.equal(comp.industry, 'Chemicals');
+    assert.equal(comp.size, '10,001+ employees');
+    assert.equal(comp.factSource, 'linkedin');
+  });
+});
+
+await TA('worker: a pasted company URL that opens a sign-in wall is reported as that, and research goes on without its facts', async () => {
+  const wall = { found: false, authwall: true, blocked: true, name: '', industry: '', size: '', hq: '', website: '', url: 'https://www.linkedin.com/authwall' };
+  await withWorker({ respond: urlSite(wall), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [{ type: 'url', slug: 'acme-corp', name: null, input: 'https://www.linkedin.com/company/acme-corp/' }] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.status, 'done', comp.error);
+    assert.equal(comp.linkedinState, 'authwall');
+    assert.equal(comp.name, 'Acme Corp');
+    assert.equal(comp.industry, '');
+    assert.equal(comp.factSource, 'none');
+    assert.deepEqual(csvByName(w.store), {});
+  });
+});
+
+// ---- v2.8: a name that fits several LinkedIn pages is not guessed --------------------
+const TWO_PAGES = bingPage([
+  { url: 'https://www.linkedin.com/company/acme-corp/', title: 'Acme Corp | LinkedIn', snippet: 'Acme Corp is a software company.' },
+  { url: 'https://www.linkedin.com/company/acme-corp-india/', title: 'Acme Corp India | LinkedIn', snippet: 'Acme Corp India is the regional arm of Acme Corp.' }
+]);
+const ONE_PAGE = bingPage([
+  { url: 'https://www.linkedin.com/company/acme-corp/', title: 'Acme Corp | LinkedIn', snippet: 'Acme Corp is a software company.' },
+  { url: 'https://www.linkedin.com/company/unrelated-llc/', title: 'Unrelated LLC | LinkedIn', snippet: 'Something else entirely.' }
+]);
+const resolveSite = (pages) => (url) => {
+  if (/bing\.com\/search\?/.test(url)) {
+    const q = queryOf(url);
+    if (isPersonQuery(q)) return personPageFor(q);
+    return /"Acme Corp" site:linkedin\.com\/company$/.test(q) ? pages : bingPage(WITHOUT_PROFILES);
+  }
+  if (/linkedin\.com\/company\//.test(url)) return { data: { found: false, authwall: false, name: '', industry: '', size: '', hq: '', website: '', url } };
+  return null;
+};
+
+await TA('worker: a name that fits two LinkedIn pages is left for the user to pin, and the result says so', async () => {
+  await withWorker({ respond: resolveSite(TWO_PAGES), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [{ type: 'name', name: 'Acme Corp', input: 'Acme Corp' }] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.status, 'done', comp.error);
+    assert.deepEqual(comp.ambiguous, ['acme-corp', 'acme-corp-india']);
+    assert.equal(comp.slug, null);
+    assert.equal(comp.url, '');
+    assert.equal(comp.outcome, 'ambiguous');
+    assert.match(comp.reviewReason, /paste the company's LinkedIn URL to pin it/);
+    // Only the direct guess for the typed name was opened; no candidate page was read for facts.
+    assert.deepEqual(w.opened.filter(u => /linkedin\.com\/company\//.test(u)), ['https://www.linkedin.com/company/acme-corp/about/']);
+    assert.deepEqual(csvByName(w.store), {});
+  });
+});
+
+await TA('worker: a name with one plausible page still resolves to it', async () => {
+  await withWorker({ respond: resolveSite(ONE_PAGE), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [{ type: 'name', name: 'Acme Corp', input: 'Acme Corp' }] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.status, 'done', comp.error);
+    assert.equal(comp.ambiguous, null);
+    assert.equal(comp.slug, 'acme-corp');
+    assert.equal(comp.url, 'https://www.linkedin.com/company/acme-corp/');
+    assert.ok(w.opened.includes('https://www.linkedin.com/company/acme-corp/about/'));
+  });
+});
+
+
+// ---- v2.9: a supplied profile address is enriched through its own pipeline ----
+// The profile page below is what the injected extractor reads on LinkedIn: an
+// h1 with the name, a headline with the role and "at Company", nothing else.
+function profileDoc(opts = {}) {
+  const name = opts.name || 'Jane Doe';
+  const headline = opts.headline || 'Chief Technology Officer at Acme Corp';
+  const scope = { querySelectorAll: () => [{ innerText: headline }, { innerText: 'Bengaluru, Karnataka, India' }, { innerText: 'Contact info' }] };
+  const h1 = { innerText: name, closest: () => scope };
+  const body = opts.body || (name + '\n' + headline + '\nExperience\nAcme Corp\nIndia');
+  return {
+    title: opts.title || (name + ' - Acme Corp | LinkedIn'),
+    body: { innerText: body },
+    querySelector(s) {
+      if (s === 'main h1' || s === 'h1') return opts.noName ? null : h1;
+      if (s === 'main') return { innerText: body };
+      return null;
+    },
+    querySelectorAll() { return []; }
+  };
+}
+const WALL_DOC = profileDoc({ title: 'Sign Up | LinkedIn', name: 'Sign in', headline: 'Join LinkedIn', body: 'Join LinkedIn to see who you know\nSign in\nJoin now' });
+const profileItem = (slug) => ({ type: 'profile', path: 'in/' + slug, url: 'https://www.linkedin.com/in/' + slug + '/', companyUrl: null, input: 'https://www.linkedin.com/in/' + slug + '/' });
+/** A site where every profile address answers with `profile`, Bing with `bing`, company pages with `company`. */
+const profileSite = (profile, extra = {}) => (url) => {
+  if (/bing\.com\/search\?/.test(url)) return extra.bing || bingPage(WITHOUT_PROFILES);
+  if (/linkedin\.com\/in\//.test(url)) return typeof profile === 'function' ? profile(url) : profile;
+  if (/linkedin\.com\/company\//.test(url)) return extra.company ? extra.company(url) : null;
+  return null;
+};
+
+await TA('worker: a supplied profile is read from its page, its company page is confirmed by name, and the row carries ten cells with the address as given', async () => {
+  const company = { data: { ...LI_COMPANY, name: 'Acme Corp', industry: 'Software', size: '501-1,000 employees',
+    hq: 'Bengaluru, Karnataka, India', website: 'https://www.acme.example/', url: 'https://www.linkedin.com/company/acme-corp/about/' } };
+  const bing = bingPage([{ url: 'https://www.linkedin.com/company/acme-corp/', title: 'Acme Corp | LinkedIn', snippet: 'Acme Corp builds software.' }]);
+  await withWorker({ respond: profileSite({ doc: profileDoc() }, { company: () => company, bing }),
+    settings: { ...plainSettings, includeEmails: true } }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem('jane-doe')] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.status, 'done', comp.error);
+    assert.equal(comp.type, 'profile');
+    assert.equal(comp.profileState, 'read');
+    assert.equal(comp.people.length, 1);
+    assert.equal(comp.people[0].name, 'Jane Doe');
+    assert.equal(comp.people[0].designation, 'Chief Technology Officer');
+    assert.equal(comp.people[0].url, 'https://www.linkedin.com/in/jane-doe/', 'the supplied address is the seed and is never replaced');
+    assert.equal(comp.people[0].urlVerified, false);
+    assert.equal(comp.name, 'Acme Corp');
+    assert.equal(comp.size, '501-1,000 employees');
+    assert.equal(comp.industry, 'Software');
+    assert.equal(comp.website, 'https://www.acme.example/');
+    assert.equal(comp.country, 'India');
+    // The existing email workflow, with its honest status.
+    assert.equal(comp.people[0].email, 'jane.doe@acme.example');
+    assert.equal(comp.people[0].emailStatus, 'estimated — unverified');
+    const row = csvByName(w.store)['Jane Doe'];
+    assert.equal(Object.keys(row).length, 10);
+    assert.equal(row.COMPANY_NAME, 'Acme Corp');
+    assert.equal(row.LINKEDIN_URL, 'https://www.linkedin.com/in/jane-doe/');
+    assert.equal(row.DESIGNATION, 'Chief Technology Officer');
+    assert.equal(row.COUNTRY, 'India');
+    assert.equal(row.WEBSITE_NAME, 'acme.example');
+  });
+});
+
+await TA('worker: a sign-in wall keeps the supplied address with blank cells; after two walls the remaining profiles are not opened, and the run says why', async () => {
+  let opened = 0;
+  await withWorker({ respond: profileSite(() => { opened++; return { doc: WALL_DOC }; }), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem('anna-lee'), profileItem('brian-cox'), profileItem('carol-diaz')] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.equal(opened, 2, 'the third profile was not requested');
+    assert.deepEqual(w.store.job.results.map(c => c.profileState), ['authwall', 'authwall', 'blocked']);
+    assert.ok(w.store.job.results.every(c => c.status === 'done' && (c.outcome === 'profile_authwall' || c.outcome === 'profile_blocked')), JSON.stringify(w.store.job.results.map(c => c.outcome)));
+    assert.match(String(w.store.job.attention), /LinkedIn asked you to sign in before showing profiles/);
+    assert.ok(w.notes.includes('ls-profile'), 'a notification was raised');
+    const table = readCsv(buildCSV(w.store.job.results));
+    assert.equal(table.length, 4, 'one row per supplied address, plus the header');
+    for (const r of table.slice(1)) {
+      assert.equal(r.length, 10);
+      assert.deepEqual(r.slice(0, 9), ['', '', '', '', '', '', '', '', ''], 'no cell holds a guess, a status or the pasted line');
+      assert.ok(['https://www.linkedin.com/in/anna-lee/', 'https://www.linkedin.com/in/brian-cox/', 'https://www.linkedin.com/in/carol-diaz/'].includes(r[9]), r[9]);
+    }
+  });
+});
+
+await TA('worker: retrying a walled profile updates the same record — never a second row — and reads it once LinkedIn shows it', async () => {
+  let walled = true;
+  await withWorker({ respond: profileSite(() => (walled ? { doc: WALL_DOC } : { doc: profileDoc() })), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem('jane-doe')] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.equal(w.store.job.results.length, 1);
+    assert.equal(w.store.job.results[0].profileState, 'authwall');
+    walled = false;
+    await w.send({ type: 'start', items: [profileItem('jane-doe')] });
+    await waitUntil(() => w.store.job.results[0].profileState === 'read' && !w.store.job.running);
+    assert.equal(w.store.job.results.length, 1, 'one record for one address');
+    assert.equal(w.store.job.results[0].people[0].name, 'Jane Doe');
+    assert.equal(Object.keys(csvByName(w.store)).length, 1);
+    assert.equal(w.store.job.attention, null, 'a clean read clears the earlier attention');
+  });
+});
+
+await TA('worker: a profile address that opens another profile, or none, keeps the address and says which', async () => {
+  await withWorker({ respond: profileSite((url) => url.endsWith('/in/jane-doe/')
+    ? { doc: profileDoc({ name: 'Someone Else' }), finalUrl: 'https://www.linkedin.com/in/someone-else/' }
+    : { doc: { title: 'Page not found | LinkedIn', body: { innerText: 'Page not found' }, querySelector: () => null, querySelectorAll: () => [] } }), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem('jane-doe'), profileItem('gone')] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.deepEqual(w.store.job.results.map(c => c.profileState), ['mismatch', 'not-found']);
+    assert.ok(w.store.job.results.every(c => c.people.length === 1 && c.people[0].name === '' && c.people[0].url === c.url));
+    const table = readCsv(buildCSV(w.store.job.results));
+    assert.equal(table.length, 3);
+    assert.equal(table[1][9], 'https://www.linkedin.com/in/jane-doe/');
+  });
+});
+
+await TA('worker: a mixed batch sends each line through its own pipeline — a company is researched, a profile is enriched, and neither borrows the other', async () => {
+  await withWorker({ respond: (url) => (/linkedin\.com\/in\//.test(url) ? { doc: profileDoc() } : companySite(url)) }, async (w) => {
+    await w.send({ type: 'start', items: [
+      { type: 'name', name: 'Meridian Industries', input: 'Meridian Industries' },
+      profileItem('jane-doe')
+    ] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const byType = Object.fromEntries(w.store.job.results.map(c => [c.type, c]));
+    assert.equal(byType.name.people.length, 4, 'the company line found its four leaders');
+    assert.ok(byType.name.people.every(p => p.url === ''), 'the leaders carry no profile address');
+    assert.equal(byType.profile.people.length, 1);
+    assert.equal(byType.profile.people[0].name, 'Jane Doe');
+    assert.equal(byType.profile.people[0].url, 'https://www.linkedin.com/in/jane-doe/');
+    assert.ok(!w.opened.some(u => /linkedin\.com\/company\/jane-doe/.test(u)), 'the profile was never resolved as a company slug');
+    assert.equal(readCsv(buildCSV(w.store.job.results)).length, 6, 'header + four leaders + one profile');
+  });
 });
 
 // ---- designation filter: what a job title names --------------------------------

@@ -1,6 +1,6 @@
 // LeadScout — popup controller (part 1: helpers, state, progress)
 
-import { DEFAULT_SETTINGS, parseInputs, buildCSV, exportRowCount, fmtEta, exportablePeople, CRM_EXPORT_HEADERS,
+import { DEFAULT_SETTINGS, parseCompanyInput, describeInputIssues, companyNotices, inputSummary, buildCSV, exportRowCount, fmtEta, exportablePeople, CRM_EXPORT_HEADERS,
   splitProspectName, linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { KEY_PROVIDERS, KEY_LABELS, normalizeKeyMeta, keyStatus, fmtDate, localDateStr, isDateStr } from './lib/keys.js';
@@ -120,11 +120,56 @@ function applyTheme() {
   document.documentElement.dataset.theme = settings.theme || 'dark';
 }
 
+// What the box holds right now: the companies that will be researched, and the
+// lines that will not — listed under the box, never silently dropped.
+const DEPTH_LABEL = { quick: 'Quick', standard: 'Standard', deep: 'Deep' };
+const DEPTH_TIME = { quick: '≈ 10 s', standard: '≈ 15–25 s', deep: '≈ 25–40 s' };
+
+function updateAdvNote() {
+  const mode = $('optMode').value;
+  const prov = $('optProvider').value;
+  const note = $('advNote');
+  if (note) note.textContent = (DEPTH_LABEL[mode] || 'Standard') + ' depth · AI enrichment ' + (prov === 'none' ? 'off' : prov);
+  const hint = $('startHint');
+  if (hint) {
+    hint.textContent = (DEPTH_LABEL[mode] || 'Standard') + ' ' + (DEPTH_TIME[mode] || DEPTH_TIME.standard) +
+      ' per company · Ctrl+Enter starts. Keep this browser window open.';
+  }
+}
+
+const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+function countText(s) {
+  const parts = [];
+  if (s.companies) parts.push(plural(s.companies, 'company', 'companies'));
+  if (s.profiles) parts.push(plural(s.profiles, 'profile', 'profiles'));
+  return parts.join(' \u00B7 ') || '0 companies';
+}
+/** The one action, named for what the list holds: companies, profiles, or both. */
+function startLabel(s) {
+  if (s.profiles && s.companies) return '\u25B6\u00A0Research & enrich \u2014 ' + countText(s);
+  if (s.profiles) return '\u25B6\u00A0Enrich ' + countText(s);
+  return '\u25B6\u00A0Start research' + (s.companies ? ' \u2014 ' + countText(s) : '');
+}
+
 function updateInputCount() {
-  const items = parseInputs($('companyInput').value);
-  $('inputCount').textContent = items.length +
-    (items.length === 1 ? ' company' : ' companies');
-  return items;
+  const parsed = parseCompanyInput($('companyInput').value);
+  const summary = inputSummary(parsed);
+  const n = parsed.items.length;
+  $('inputCount').textContent = countText(summary);
+  const issues = describeInputIssues(parsed);
+  const box = $('inputIssues');
+  box.replaceChildren(...issues.map(text => {
+    const p = document.createElement('p');
+    p.textContent = text;
+    return p;
+  }));
+  box.classList.toggle('hidden', !issues.length);
+  const start = $('btnStart');
+  start.disabled = n === 0;
+  start.textContent = startLabel(summary);
+  start.title = n ? '' : 'Paste at least one company name, a LinkedIn company page or a person\'s profile address';
+  updateAdvNote();
+  return parsed;
 }
 
 function currentProviderKeyReady() {
@@ -165,8 +210,10 @@ function renderProgress() {
   else if (job.running) {
     const cur = (job.queue || [])[job.cursor];
     label = cur && cur.status === 'working'
-      ? ('Researching: ' + (cur.name || cur.input))
-      : 'Working…';
+      ? (cur.type === 'profile'
+        ? 'Reading profile: ' + String(cur.url || cur.input || '').replace(/^https?:\/\/(?:www\.)?linkedin\.com\//i, '')
+        : 'Researching: ' + (cur.name || cur.input))
+      : 'Working\u2026';
   } else if (job.finishedAt) label = 'Finished';
   $('progLabel').textContent = label;
 
@@ -217,7 +264,9 @@ function renderQueueChips() {
   for (const q of queue) {
     const el = document.createElement('span');
     el.className = 'q-item ' + (q.status || 'queued');
-    let txt = (q.name || q.input || '').slice(0, 26);
+    let txt = (q.type === 'profile'
+      ? String(q.url || q.input || '').replace(/^https?:\/\/(?:www\.)?linkedin\.com\//i, '')
+      : String(q.name || q.input || '')).slice(0, 26);
     if (q.status === 'done') txt += ' ✓';
     if (q.status === 'failed') txt += ' ✗';
     el.textContent = txt;
@@ -358,6 +407,7 @@ function reviewDisplay(comp, pastOnly) {
     source_blocked: ['SOURCE BLOCKED', 'Company website blocked automated access'],
     source_error: ['SOURCE ERROR', 'Company website pages could not be read'],
     search_error: ['SEARCH ERROR', 'Search results could not be read'],
+    ambiguous: ['REVIEW', 'Several LinkedIn pages match this name — paste the company\'s LinkedIn URL to pin it'],
     no_profile_results: ['NO PROFILES', 'No matching LinkedIn profiles were returned by Bing'],
     candidates_rejected: ['REVIEW', 'Profile candidates did not pass company/current-role checks'],
     no_public_match: ['REVIEW', 'No evidence-backed decision-maker was found']
@@ -395,6 +445,8 @@ function renderResults(force) {
   $('resSummary').textContent =
     peopleCount + ' people · ' + verifiedCount + ' verified' + resolveSummary(job.results || []);
   renderFindMissing();
+  renderNotices();
+  updateExportLabel();
   // The designation list is built from everyone on screen; a role that nobody
   // on screen names any more is let go here.
   ui.role = fillRoleSelect($('resRole'), rows.map(r => r.p), ui.role);
@@ -465,6 +517,32 @@ function renderResults(force) {
   tbody.replaceChildren(frag);
 }
 
+/** Identity and LinkedIn-page notes for the companies on screen — never a silent gap. */
+function renderNotices() {
+  const list = $('resNotice');
+  if (!list) return;
+  const notes = companyNotices((job && job.results) || []);
+  list.replaceChildren(...notes.map(text => {
+    const li = document.createElement('li');
+    li.textContent = text;
+    return li;
+  }));
+  list.classList.toggle('hidden', !notes.length);
+}
+
+/** The export button says what the file will hold: every accepted person, or only the rows in view. */
+function updateExportLabel() {
+  const btn = $('btnDlCsv');
+  if (!btn) return;
+  const filtering = (ui.filter !== 'all') || !!ui.search || !!ui.role;
+  const n = exportRowCount(filteredExportComps());
+  btn.textContent = '\u2B07\u00A0 Download CSV \u2014 ' +
+    (filtering ? n + (n === 1 ? ' person' : ' people') + ' in view (filters applied)' : 'all ' + n + ' people');
+  btn.title = filtering
+    ? 'The file follows the filter, the search and the designation chosen — clear them to export everyone'
+    : 'The file holds every accepted person in the ten CRM columns';
+}
+
 /** The one row shown when the filters leave nobody: what is on, and the way back. */
 function noMatchRow(visible) {
   const tr = document.createElement('tr');
@@ -479,9 +557,12 @@ function noMatchRow(visible) {
 // -------------------------------------------------------------- actions ----
 
 async function doStart() {
-  const items = updateInputCount();
+  const parsed = updateInputCount();
+  const items = parsed.items;
   if (!items.length) {
-    toast('Paste at least one LinkedIn URL or company name');
+    toast(parsed.invalid.length
+      ? 'Nothing to research — the note under the box says why each line was left out'
+      : 'Paste at least one LinkedIn company page address or company name', 3200);
     return;
   }
   const prov = $('optProvider').value;
@@ -504,7 +585,11 @@ async function doStart() {
     toast('Start failed: ' + String(res.error || 'unknown'), 3200);
     return;
   }
-  toast('Researching ' + res.count + ' companies…');
+  const leftOut = parsed.invalid.length;
+  const mixed = parsed.items.some(i => i.type === 'profile');
+  toast((mixed ? 'Working on ' : 'Researching ') + res.count + (mixed ? ' items' : ' companies') + '\u2026' + (leftOut
+    ? ' ' + leftOut + (leftOut === 1 ? ' line was' : ' lines were') + ' left out \u2014 see the note under the box.' : ''),
+    leftOut ? 5000 : 1800);
   await loadState();
   renderProgress();
   renderResults(true);
@@ -539,6 +624,7 @@ async function doRetryFailed() {
   if (!failed.length) return;
   const requeued = failed.map(q => ({
     type: q.type, slug: q.slug, name: q.name, input: q.input,
+    url: q.url || null, companyUrl: q.companyUrl || null,
     status: 'queued', error: ''
   }));
   await sendMsgRetry({ type: 'start', items: requeued });
@@ -555,6 +641,7 @@ async function doRefreshAll() {
   if (!done.length) return;
   const requeued = done.map(q => ({
     type: q.type, slug: q.slug, name: q.name, input: q.input,
+    url: q.url || null, companyUrl: q.companyUrl || null,
     status: 'queued', error: ''
   }));
   await sendMsgRetry({ type: 'start', items: requeued });
@@ -962,7 +1049,7 @@ async function clearKey(provider) {
 }
 
 function openSettings(focus) {
-  $('setProvider').value = settings.provider || 'groq';
+  $('setProvider').value = settings.provider || 'none';
   settings.keyMeta = normalizeKeyMeta(settings.keyMeta);
   for (const p of KEY_PROVIDERS) {
     $(keyInputId(p)).value = (settings.keys && settings.keys[p]) || '';
@@ -1108,6 +1195,8 @@ function wire() {
     $('companyInput').value = '';
     updateInputCount();
   });
+  onChange('optMode', updateAdvNote);
+  onChange('optProvider', updateAdvNote);
 
   on('btnPause', doPause);
   on('btnResume', doResume);
@@ -1206,7 +1295,7 @@ async function init() {
   await loadState();
   applyTheme();
   $('optMode').value = settings.scanMode || 'standard';
-  $('optProvider').value = settings.provider || 'groq';
+  $('optProvider').value = settings.provider || 'none';
   $('optDeepScan').checked = settings.deepScan !== false;
   $('optEmails').checked = settings.includeEmails !== false;
   $('optResolve').checked = settings.resolveProfiles === true;
