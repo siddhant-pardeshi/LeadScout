@@ -9,7 +9,7 @@ import {
   officialLeadershipCandidate, inferWebsiteFromSerp, officialPageCandidate, classifyOutcome,
   domainMatchesCompany, websiteCandidates, companyFactsFromPage, resolveTargets, countryFromSerp,
   linkedinUrlForExport, isLinkedInProfile, findMissingView, findMissingNote, findMissingOutcome,
-  blankProfileReason, foundByLabel, lookupSummaryText, lookupTitleText
+  blankProfileReason, foundByLabel, lookupSummaryText, lookupTitleText, crmRowCells, exportablePeople, batchLabel
 } from '../lib/parse.js';
 import {
   RECORD_FIELDS, RESOLVE_STATUS, emptyRecord, normalizeRecord, recordKey, mergeRecords,
@@ -20,7 +20,8 @@ import {
 import { diagnose, reportText, readCsv, headline } from '../lib/diagnose.js';
 import { classifyDesignation, seniorityBonus } from '../lib/rank.js';
 import { extractJson, assertSafeUrl } from '../lib/ai.js';
-import { extractBingResults, extractOfficialLeadership, extractLinkedInCompany } from '../lib/extract.js';
+import { extractBingResults, extractOfficialLeadership, extractLinkedInCompany, readProfilePageState } from '../lib/extract.js';
+import { extractPageLeads } from '../content.js';
 import {
   KEY_PROVIDERS, emptyKeyMeta, normalizeKeyMeta, isDateStr, localDateStr,
   daysLeft, keyStatus, fmtDate, maskKey
@@ -279,6 +280,82 @@ T('companyNotices: an unread profile is reported with its address and what to do
 });
 
 
+
+// ---- v2.9.1: an address line pasted with Markdown's backslash escapes ----
+// The field report's exact three lines: the scheme colon and the host's dots
+// escaped, a trailing line-escape backslash on the first two, and a trailing
+// nonbreaking space on the last. Nothing here touches the network.
+const ESCAPED_REPORT_LINES = [
+  'https\\://www\\.linkedin\\.com/in/sanjay-joshi-parle-products/\\',
+  'https\\://www\\.linkedin\\.com/in/ronakdesai/\\',
+  'https\\://www\\.linkedin\\.com/in/navnitpandita/\u00a0'
+].join('\n');
+const REPORT_CANONICAL = [
+  'https://www.linkedin.com/in/sanjay-joshi-parle-products/',
+  'https://www.linkedin.com/in/ronakdesai/',
+  'https://www.linkedin.com/in/navnitpandita/'
+];
+
+T("escaped input: the report's three lines are three profile items with canonical addresses — no company names, nothing refused", () => {
+  const parsed = parseCompanyInput(ESCAPED_REPORT_LINES);
+  assert.deepEqual(parsed.items.map(i => i.type), ['profile', 'profile', 'profile']);
+  assert.deepEqual(parsed.items.map(i => i.url), REPORT_CANONICAL);
+  assert.equal(parsed.items.filter(i => i.type === 'name').length, 0, 'no line fell through to a company name');
+  assert.equal(parsed.invalid.length + parsed.duplicates.length + parsed.skipped.length, 0);
+  assert.deepEqual(inputSummary(parsed), { companies: 0, profiles: 3 });
+  assert.deepEqual(describeInputIssues(parsed), []);
+});
+
+T('escaped input: a trailing nonbreaking space is trimmed, and the escaped and plain forms of one address are one person', () => {
+  const parsed = parseCompanyInput([
+    'https://www.linkedin.com/in/navnitpandita/\u00a0',
+    'https\\://www\\.linkedin\\.com/in/navnitpandita/\\',
+    'www\\.linkedin\\.com/in/navnitpandita/'
+  ].join('\n'));
+  assert.deepEqual(parsed.items.map(i => i.url), ['https://www.linkedin.com/in/navnitpandita/']);
+  assert.deepEqual(parsed.duplicates.map(d => d.line), [2, 3]);
+  assert.deepEqual(inputSummary(parsed), { companies: 0, profiles: 1 });
+});
+
+T('escaped input: an escaped company page is a company; an escaped look-alike and an escaped listing are refused for what they are', () => {
+  const parsed = parseCompanyInput([
+    'https\\://www\\.linkedin\\.com/company/parle-products/\\',
+    'www\\.linkedin\\.com/company/parle-agro/',
+    'https\\://www\\.linkedin\\.com\\.evil\\.com/in/jane-doe/',
+    'https\\://www\\.linkedin\\.com/pub/dir/Jane/Doe'
+  ].join('\n'));
+  assert.deepEqual(parsed.items.map(i => i.type + ':' + (i.slug || i.url)), ['url:parle-products', 'url:parle-agro']);
+  assert.deepEqual(parsed.invalid.map(i => i.line), [3, 4]);
+  assert.match(parsed.invalid[0].reason, /look-alike address \(www\.linkedin\.com\.evil\.com\)/);
+  assert.match(parsed.invalid[1].reason, /not a person's profile \(\/pub\/dir\/\)/);
+});
+
+T('escaped input: a Markdown link whose destination is escaped, and a country host without a scheme, are read as the person they name', () => {
+  const parsed = parseCompanyInput([
+    '| [Jane Doe](https\\://www\\.linkedin\\.com/in/jane-doe/\\) |',
+    'in\\.linkedin\\.com/in/jane-doe/',
+    'https\\://uk\\.linkedin\\.com/in/jane-doe/'
+  ].join('\n'));
+  assert.deepEqual(parsed.items.map(i => i.url), ['https://www.linkedin.com/in/jane-doe/']);
+  assert.deepEqual(parsed.duplicates.map(d => d.line), [2, 3]);
+  assert.deepEqual(inputSummary(parsed), { companies: 0, profiles: 1 });
+});
+
+T('escaped input: a backslash that is not a recognized escape is a per-line error, never a silent company name; a name keeps its backslashes', () => {
+  const parsed = parseCompanyInput([
+    'https\\://www\\.linkedin\\.com/in/ja\\ne-doe/',
+    'https\\:/x',
+    'Acme\\Corp Industries'
+  ].join('\n'));
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].type, 'name');
+  assert.equal(parsed.items[0].name, 'Acme\\Corp Industries', 'a backslash in a name is never stripped');
+  assert.deepEqual(parsed.invalid.map(i => i.line), [1, 2]);
+  assert.match(parsed.invalid[0].reason, /still has backslashes/);
+  assert.match(describeInputIssues(parsed)[0], /Line 1 is an address that still has backslashes/);
+  assert.equal(readCompanyUrl('https\\://www\\.linkedin\\.com/in/ja\\ne-doe/').kind, 'malformed');
+  assert.equal(readCompanyUrl('Acme\\Corp Industries'), null);
+});
 
 T('titleCaseSlug', () => {
   assert.equal(titleCaseSlug('postman-platform'), 'Postman Platform');
@@ -3477,6 +3554,584 @@ await TA('worker: a mixed batch sends each line through its own pipeline — a c
     assert.ok(!w.opened.some(u => /linkedin\.com\/company\/jane-doe/.test(u)), 'the profile was never resolved as a company slug');
     assert.equal(readCsv(buildCSV(w.store.job.results)).length, 6, 'header + four leaders + one profile');
   });
+});
+
+// ---- v2.9.1: the report's three escaped lines, through the real worker ----
+// The same paste as the field report, on the fixed stand-in pages: readable
+// profiles on one run, a sign-in wall on the other. No live request is made.
+const REPORT_PROFILE_DOCS = {
+  'sanjay-joshi-parle-products': profileDoc({ name: 'Sanjay Joshi', headline: 'President at Parle Products' }),
+  'ronakdesai': profileDoc({ name: 'Ronak Desai', headline: 'Chief Executive Officer at Parle Products' }),
+  'navnitpandita': profileDoc({ name: 'Navnit Pandita', headline: 'Managing Director at Parle Products' })
+};
+
+await TA("worker: the report's three escaped lines reach the queue as profiles, are read, and come back as three ten-cell CSV rows with canonical addresses", async () => {
+  const items = parseCompanyInput(ESCAPED_REPORT_LINES).items;
+  assert.equal(items.length, 3);
+  assert.ok(items.every(i => i.type === 'profile'));
+  await withWorker({ respond: profileSite((url) => {
+    const slug = (String(url).match(/linkedin\.com\/in\/([^/?#]+)/) || [])[1];
+    return { doc: REPORT_PROFILE_DOCS[slug] || profileDoc() };
+  }), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.ok(w.store.job.queue.every(i => i.type === 'profile'), 'no line became a company item');
+    assert.deepEqual(w.store.job.results.map(c => c.type), ['profile', 'profile', 'profile']);
+    assert.deepEqual(w.store.job.results.map(c => c.profileState), ['read', 'read', 'read']);
+    assert.deepEqual(w.store.job.results.map(c => c.people[0].name), ['Sanjay Joshi', 'Ronak Desai', 'Navnit Pandita']);
+    const table = readCsv(buildCSV(w.store.job.results));
+    assert.equal(table.length, 4, 'the header and exactly three rows');
+    assert.equal(table[0].join(','), CRM_EXPORT_HEADERS.join(','), 'the CSV contract is unchanged');
+    for (const row of table.slice(1)) {
+      assert.equal(row.length, 10);
+      assert.ok(row[9].startsWith('https://www.linkedin.com/in/'), row[9]);
+      assert.ok(!row[9].includes('\\'), 'the canonical address, not the pasted escapes');
+    }
+    assert.deepEqual(table.slice(1).map(r => r[9]).sort(), [...REPORT_CANONICAL].sort());
+    assert.deepEqual(table.slice(1).map(r => (r[0] + ' ' + r[1]).trim()).sort(), ['Navnit Pandita', 'Ronak Desai', 'Sanjay Joshi']);
+  });
+});
+
+await TA("worker: the report's three escaped lines behind a sign-in wall are still three rows — the address kept, every other cell blank — and one wall does not stop the others", async () => {
+  const items = parseCompanyInput(ESCAPED_REPORT_LINES).items;
+  await withWorker({ respond: profileSite(() => ({ doc: WALL_DOC })), settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.deepEqual(w.store.job.results.map(c => c.profileState), ['authwall', 'authwall', 'blocked']);
+    assert.ok(w.store.job.results.every(c => c.status === 'done'), 'a blocked profile still finishes as its own row');
+    assert.match(String(w.store.job.attention), /LinkedIn asked you to sign in before showing profiles/);
+    const table = readCsv(buildCSV(w.store.job.results));
+    assert.equal(table.length, 4, 'one row per supplied address, plus the header');
+    assert.equal(table[0].join(','), CRM_EXPORT_HEADERS.join(','));
+    for (const row of table.slice(1)) {
+      assert.equal(row.length, 10);
+      assert.deepEqual(row.slice(0, 9), ['', '', '', '', '', '', '', '', ''], 'no cell holds a guess, a status or the pasted line');
+      assert.ok(REPORT_CANONICAL.includes(row[9]), row[9]);
+    }
+    assert.deepEqual(table.slice(1).map(r => r[9]).sort(), [...REPORT_CANONICAL].sort());
+  });
+});
+
+// ---- v2.9.2: a supplied profile, on a page laid out the way LinkedIn's is ----
+// A small element tree, so a fixture can hold the header card, an Experience
+// list and the page's own noise, and the injected functions read it with the
+// selectors they use in the browser. Inline elements share a line, as the
+// rendered text joins them there; every other element starts one.
+
+/** One element: its tag, its attributes and its children. */
+function el(tag, attrs, ...kids) {
+  const onChain = (n, selector) => {
+    const chain = selector.split(/\s+/);
+    if (!el.partOk(n, chain[chain.length - 1])) return false;
+    let up = n.parentElement;
+    for (let i = chain.length - 2; i >= 0; i--) {
+      while (up && !el.partOk(up, chain[i])) up = up.parentElement;
+      if (!up) return false;
+      up = up.parentElement;
+    }
+    return true;
+  };
+  const within = (n) => n.children.flatMap(c => (typeof c === 'string' ? [] : [c, ...within(c)]));
+  const node = {
+    tag: tag.toLowerCase(), attrs: attrs || {}, children: [], parentElement: null,
+    get innerText() {
+      return this.children.map(c => {
+        if (typeof c === 'string') return c;
+        const edge = el.inline.has(c.tag) ? '' : '\n';
+        return edge + c.innerText + edge;
+      }).join('');
+    },
+    get textContent() { return this.children.map(c => (typeof c === 'string' ? c : c.textContent)).join(''); },
+    get content() { return this.attrs.content || ''; },
+    get href() { try { return this.attrs.href ? new URL(this.attrs.href, globalThis.location.href).href : ''; } catch (e) { return ''; } },
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? String(this.attrs[name]) : null; },
+    closest(selector) { for (let n = this; n; n = n.parentElement) if (selector.split(/\s*,\s*/).some(s => onChain(n, s))) return n; return null; },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+    querySelectorAll(selector) { return within(this).filter(n => selector.split(/\s*,\s*/).some(s => onChain(n, s))); }
+  };
+  for (const kid of kids.flat(Infinity)) {
+    if (typeof kid !== 'string') kid.parentElement = node;
+    node.children.push(kid);
+  }
+  return node;
+}
+/** One compound selector: a tag, then any number of classes, ids and attribute tests. */
+el.partOk = (n, part) => {
+  const m = part.match(/^([a-z][\w-]*)((?:[.#][\w-]+|\[[^\]]+\])*)$/i);
+  if (!m) throw new Error('fixture selector not supported: ' + part);
+  if (m[1] && n.tag !== m[1].toLowerCase()) return false;
+  for (const p of m[2].match(/[.#][\w-]+|\[[^\]]+\]/g) || []) {
+    if (p[0] === '.') { if (!String(n.attrs.class || '').split(/\s+/).includes(p.slice(1))) return false; }
+    else if (p[0] === '#') { if (n.attrs.id !== p.slice(1)) return false; }
+    else {
+      const a = p.slice(1, -1).match(/^([\w-]+)(?:(\*=|=)"?([^"\]]*)"?)?$/);
+      if (!a) throw new Error('fixture attribute selector not supported: ' + p);
+      const has = Object.prototype.hasOwnProperty.call(n.attrs, a[1]);
+      const value = has ? String(n.attrs[a[1]]) : null;
+      if (!a[2] ? !has : value === null || (a[2] === '*=' ? !value.includes(a[3]) : value !== a[3])) return false;
+    }
+  }
+  return true;
+};
+el.inline = new Set(['span', 'a', 'b', 'strong', 'i', 'em', 'img']);
+
+function pageDoc({ title, head = [], body = [] }) {
+  const doc = el('html', {}, el('head', {}, ...head), el('body', {}, ...body));
+  doc.title = title;
+  doc.body = doc.children[1];
+  return doc;
+}
+/** Runs an injected function on one fixture page, the way the browser injects it. */
+const onPage = (url, doc, fn) => {
+  const here = new URL(url);
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const hadLocation = Object.prototype.hasOwnProperty.call(globalThis, 'location');
+  const old = { document: globalThis.document, location: globalThis.location };
+  globalThis.document = doc;
+  globalThis.location = { href: here.href, hostname: here.hostname, pathname: here.pathname };
+  try { return fn(); } finally {
+    if (hadDocument) globalThis.document = old.document; else delete globalThis.document;
+    if (hadLocation) globalThis.location = old.location; else delete globalThis.location;
+  }
+};
+const atProfile = (slug) => 'https://www.linkedin.com/in/' + slug + '/';
+const metaTag = (property, content) => el('meta', { property, content });
+const siteNav = (signedOut) => el('header', {},
+  el('a', { href: 'https://www.linkedin.com/feed/' }, 'LinkedIn'),
+  el('nav', {}, el('ul', {},
+    ...['Home', 'My Network', 'Jobs', 'Messaging', 'Notifications'].map(label => el('li', {}, el('a', { href: '#' }, label))),
+    ...(signedOut ? [el('li', {}, el('a', { href: '/signup' }, 'Join now')), el('li', {}, el('a', { href: '/login' }, 'Sign in'))] : []))));
+/** The right-hand rail of a profile page: other people, never this one. */
+const alsoViewed = () => el('aside', {},
+  el('h2', {}, 'People also viewed'),
+  el('li', {}, el('a', { href: atProfile('someone-else') }, 'Someone Else'), el('div', {}, 'Chief Financial Officer at Other Co')),
+  el('li', {}, el('a', { href: atProfile('another-one') }, 'Another One'), el('div', {}, 'Vice President of Sales at Third Co')));
+const siteFooter = () => el('footer', {}, el('ul', {}, ...['About', 'Accessibility', 'User Agreement', 'Privacy Policy'].map(t => el('li', {}, t))));
+/** The person's own card, the page's first section. */
+const profileCard = (slug, name, headline, opts = {}) => el('section', { class: 'artdeco-card pv-top-card break-words mt2' },
+  el('div', { class: 'pv-top-card__photo-wrapper' }, el('img', { class: 'pv-top-card__photo', alt: name })),
+  el('div', { class: 'flex-1 min-width-0' },
+    el('div', { class: 'pv-top-card__non-self-detail-wide' },
+      el('h1', { class: 'text-heading-xlarge inline break-words' }, opts.heading || name),
+      ...(opts.pronouns ? [el('span', { class: 'pv-top-card--pronouns' }, ' ' + opts.pronouns)] : [])),
+    ...(headline ? [el('div', { class: 'text-body-medium break-words' }, headline)] : []),
+    el('div', { class: 'text-body-small t-14 t-black--light mt1 break-words' },
+      el('span', { class: 'text-body-small inline t-black--light break-words' }, 'Bengaluru, Karnataka, India'),
+      el('span', { 'aria-hidden': 'true' }, ' · '),
+      el('span', { class: 'text-body-small' }, '500+ connections'),
+      el('span', { 'aria-hidden': 'true' }, ' · '),
+      el('a', { href: atProfile(slug) }, 'Contact info')),
+    el('div', { class: 'pv-top-card__actions mt-display-block' },
+      ...['Message', 'Connect', 'More'].map(label => el('button', {}, el('span', { class: 'artdeco-button__text' }, label))))));
+/** One Experience entry. LinkedIn marks each value with a hidden label, which the rendered text joins to it. */
+const experienceEntry = ([role, company, href, dates]) => {
+  const glued = (label, value) => el('div', { class: 'display-flex align-items-center' },
+    el('span', { class: 'visually-hidden' }, label), value);
+  return el('li', { class: 'artdeco-list__item pv-profile-section__list-item' },
+    el('a', { href, 'aria-label': company, class: 'pv-entity__logo company-page-logo' }, el('img', { alt: company })),
+    el('div', { class: 'display-flex flex-column full-width align-self-center' },
+      glued('Title', el('span', { class: 't-14 t-normal' }, role)),
+      glued('Company name', el('a', { href, 'data-control-name': 'control.company' }, el('span', { class: 't-14 t-normal' }, company))),
+      el('div', { class: 'display-flex align-items-center t-14 t-normal text-body-medium' },
+        el('span', { class: 'visually-hidden' }, 'Employment duration'),
+        el('span', { class: 't-14 t-normal t-black--light' }, dates)),
+      el('button', {}, el('span', {}, 'Show details'))));
+};
+/** The Experience section. Each entry is [role, company, company page, dates], newest first. */
+const experience = (...entries) => el('section', { class: 'artdeco-card pv-profile-card break-words mt2' },
+  el('div', { id: 'experience' },
+    el('div', { class: 'pv-profile-card__section-header' },
+      el('h2', { class: 'pv-profile-section__card-heading' }, 'Experience'),
+      el('a', { href: '#', 'aria-label': 'Add experience' }, 'Add profile section')),
+    el('ul', { class: 'experience__list' }, ...entries.map(experienceEntry))));
+/**
+ * The public profile page, as a signed-out visitor sees it: a simpler card whose
+ * headline is a second-level heading, and entries that name the employer on a
+ * line with the kind of job, without a company link. Each entry is [role, company, kind, dates].
+ */
+const publicCard = (name, headline) => el('section', { class: 'core-rail' },
+  el('section', {}, el('div', { class: 'top-card-layout' }, el('div', { class: 'top-card-layout__card' },
+    el('div', {},
+      el('h1', { class: 'top-card-layout__title' }, name),
+      el('h2', { class: 'top-card-layout__headline break-words mt1' }, headline),
+      el('h3', { class: 'top-card-layout__location' }, 'Bengaluru, Karnataka, India'))))));
+const publicExperience = (...entries) => el('section', { id: 'experience' },
+  el('h2', { class: 'pv-profile-section__card-heading' }, 'Experience'),
+  el('ul', {}, ...entries.map(([role, company, kind, dates]) => el('li', {},
+    el('div', { class: 'display-flex justify-space-between' },
+      el('div', {},
+        el('h3', { class: 't-16 t-black t-bold' }, role),
+        el('div', {}, el('span', { class: 't-14 t-black--light t-normal' }, company + (kind ? ' · ' + kind : ''))),
+        el('span', {}, el('span', { class: 't-14 t-black--light t-normal' }, dates))))))));
+const publicPage = (slug, name, headline, ...entries) => pageDoc({
+  title: name + ' - ' + headline + ' | LinkedIn',
+  head: [metaTag('og:title', name), metaTag('og:url', atProfile(slug)), el('link', { rel: 'canonical', href: atProfile(slug) })],
+  body: [siteNav(true), el('main', { id: 'main-content' }, publicCard(name, headline), publicExperience(...entries)), alsoViewed(), siteFooter()]
+});
+/**
+ * A profile page: the site's navigation, the person's card or the unpainted
+ * shell in its place, the sections under it and the rail beside it.
+ * `declared` is the profile the page's own metadata names, when it is not this one.
+ */
+const profilePage = (slug, { title, ogTitle, card = null, sections = [], declared, person, signedOut = false }) => pageDoc({
+  title,
+  head: [
+    metaTag('og:title', ogTitle === undefined ? title : ogTitle),
+    metaTag('og:url', declared || atProfile(slug)),
+    el('link', { rel: 'canonical', href: declared || atProfile(slug) }),
+    ...(person ? [el('script', { type: 'application/ld+json' }, JSON.stringify(person))] : [])
+  ],
+  body: [
+    siteNav(signedOut),
+    el('main', { id: 'main-content', class: 'scaffold-layout--main' },
+      ...(card ? [card] : [el('div', { class: 'scaffold-layout__loader' }, 'Loading')]),
+      ...sections),
+    alsoViewed(),
+    siteFooter()
+  ]
+});
+/** What the extractor reads on a profile page, as [first name, last name, role, company]. */
+const readAs = (slug, page) => {
+  const rows = onPage(atProfile(slug), page, () => extractPageLeads()).rows;
+  return [rows[0].firstName, rows[0].lastName, rows[0].designation, rows[0].company];
+};
+const painted = (slug, name, headline) => ({ title: name + ' - ' + headline + ' | LinkedIn', card: profileCard(slug, name, headline) });
+const shell = (slug) => ({ title: 'LinkedIn', ogTitle: 'LinkedIn', signedOut: true });
+
+T('profile page: a painted card gives the person, the headline as the role and the employer named in it', () => {
+  const slug = 'jane-doe';
+  const page = profilePage(slug, { ...painted(slug, 'Jane Doe', 'Chief Technology Officer at Acme Corp'),
+    sections: [experience(['Senior Engineer', 'Old Corp', 'https://www.linkedin.com/company/old-corp/', 'Jan 2015 - Dec 2019 · 4 yrs'])] });
+  assert.deepEqual(readAs(slug, page), ['Jane', 'Doe', 'Chief Technology Officer', 'Acme Corp']);
+  // The rail holds other people with roles, and the card its buttons: neither is read.
+  assert.equal(onPage(atProfile(slug), page, () => extractPageLeads()).rows.length, 1);
+  // Pronouns after the name are not part of it.
+  const withPronouns = profilePage(slug, { ...painted(slug, 'Jane Doe', 'Chief Technology Officer at Acme Corp'),
+    card: profileCard(slug, 'Jane Doe', 'Chief Technology Officer at Acme Corp', { pronouns: '(she/her)' }) });
+  assert.deepEqual(readAs(slug, withPronouns), ['Jane', 'Doe', 'Chief Technology Officer', 'Acme Corp']);
+});
+
+T('profile page: a heading that has not been painted is covered by the page\'s own title, its Open Graph title, or a Person block for this profile', () => {
+  // The tab's title, with the unread count a signed-in tab can carry.
+  assert.deepEqual(readAs('ronakdesai', profilePage('ronakdesai', {
+    title: '(1) Ronak Desai - Chief Executive Officer at Parle | LinkedIn', ogTitle: 'LinkedIn', signedOut: true
+  })), ['Ronak', 'Desai', 'Chief Executive Officer', 'Parle']);
+  // Only the Open Graph title.
+  assert.deepEqual(readAs('navnitpandita', profilePage('navnitpandita', {
+    title: 'LinkedIn', ogTitle: 'Navnit Pandita - Managing Director at Parle'
+  })), ['Navnit', 'Pandita', 'Managing Director', 'Parle']);
+  // Only structured data that states which profile it describes.
+  const sanjay = 'sanjay-joshi-parle-products';
+  assert.deepEqual(readAs(sanjay, profilePage(sanjay, { title: 'LinkedIn', ogTitle: 'LinkedIn',
+    person: { '@type': 'Person', name: 'Sanjay Joshi', jobTitle: 'President at Parle Products', mainEntityOfPage: { '@id': atProfile(sanjay) } }
+  })), ['Sanjay', 'Joshi', 'President', 'Parle Products']);
+});
+
+T('profile page: a shell, a stranger\'s details and the address itself name nobody', () => {
+  const slug = 'sanjay-joshi-parle-products';
+  const nobody = (page) => assert.deepEqual(onPage(atProfile(slug), page, () => extractPageLeads()).rows, []);
+  // The unpainted page: navigation and loader only.
+  nobody(profilePage(slug, shell(slug)));
+  // A card whose heading is the sign-in button.
+  nobody(profilePage(slug, { title: 'LinkedIn', card: profileCard(slug, 'Sign in', 'Join LinkedIn'), signedOut: true }));
+  // A Person block for somebody else, and one with no address at all.
+  nobody(profilePage(slug, { title: 'LinkedIn', ogTitle: 'LinkedIn', person: { '@type': 'Person', name: 'Someone Else', url: atProfile('someone-else') } }));
+  nobody(profilePage(slug, { title: 'LinkedIn', ogTitle: 'LinkedIn', person: { '@type': 'Person', name: 'A Name Without An Address' } }));
+  // A page that declares another profile names nobody here, whatever its title says.
+  nobody(profilePage(slug, { title: 'Sanjay Joshi - President at Parle Products | LinkedIn', declared: atProfile('someone-else') }));
+  // The address spells a name; the page says nothing. The slug is never a source.
+  nobody(profilePage('jane-doe', shell('jane-doe')));
+});
+
+T('profile page: one-word names, names in other alphabets and short headlines are read as the page shows them', () => {
+  const cases = [
+    ['madhuri', 'Madhuri', 'Founder at Madhuri Films', ['Madhuri', '', 'Founder', 'Madhuri Films']],
+    ['ronak-desai', 'रोनक देसाई', 'Chief Executive Officer at Parle', ['रोनक', 'देसाई', 'Chief Executive Officer', 'Parle']],
+    ['zhang-san', '张三', 'Founder at Alibaba', ['张三', '', 'Founder', 'Alibaba']],
+    ['anne-marie', 'Anne-Marie O’Neill', 'CEO', ['Anne-Marie', 'O’Neill', 'CEO', '']],
+    ['jose-garcia', 'José García-López', 'Co-Founder and CEO', ['José', 'García-López', 'Co-Founder and CEO', '']],
+    // Particles and surnames keep their place: the first word is the first name.
+    ['maria', 'María de la Concepción García y López', 'CEO at Banco Sur', ['María', 'de la Concepción García y López', 'CEO', 'Banco Sur']]
+  ];
+  for (const [slug, name, headline, expected] of cases) {
+    assert.deepEqual(readAs(slug, profilePage(slug, painted(slug, name, headline))), expected, name);
+  }
+});
+
+T('profile page: when the headline names no employer, the topmost Experience entry gives it only while that role is current', () => {
+  const slug = 'jane-doe';
+  const NEW_CO = 'https://www.linkedin.com/company/new-co/';
+  const OLD_CORP = 'https://www.linkedin.com/company/old-corp/';
+  // The current company first, an older job under it.
+  assert.deepEqual(readAs(slug, profilePage(slug, { title: 'LinkedIn',
+    sections: [experience(['Chief Technology Officer', 'New Co', NEW_CO, 'Jan 2020 - Present · 6 yrs'],
+      ['Senior Engineer', 'Old Corp', OLD_CORP, 'Jan 2015 - Dec 2019 · 4 yrs'])],
+    card: profileCard(slug, 'Jane Doe', 'Chief Technology Officer') })),
+  ['Jane', 'Doe', 'Chief Technology Officer', 'New Co']);
+  // The top entry has ended: a past role, and no company is claimed.
+  assert.deepEqual(readAs(slug, profilePage(slug, { title: 'LinkedIn',
+    sections: [experience(['Senior Engineer', 'Old Corp', OLD_CORP, 'Jan 2015 - Dec 2019 · 4 yrs'])],
+    card: profileCard(slug, 'Jane Doe', 'Consultant') })), ['Jane', 'Doe', 'Consultant', '']);
+  // No headline at all: the current entry gives the role as well.
+  assert.deepEqual(readAs(slug, profilePage(slug, { title: 'LinkedIn',
+    sections: [experience(['Founder', 'Own Studio', 'https://www.linkedin.com/company/own-studio/', '2022 - Present'])],
+    card: profileCard(slug, 'Jane Doe', '') })), ['Jane', 'Doe', 'Founder', 'Own Studio']);
+});
+
+T('profile page: the public profile, as a signed-out visitor sees it, is read the same way', () => {
+  const slug = 'jane-doe';
+  // The headline is a second-level heading, and the employer has no company link:
+  // it is named on the line with the kind of job.
+  assert.deepEqual(readAs(slug, publicPage(slug, 'Jane Doe', 'Chief Technology Officer',
+    ['Chief Technology Officer', 'New Co', 'Full-time', 'Jan 2020 - Present · 6 yrs'],
+    ['Senior Engineer', 'Old Corp', 'Full-time', 'Jan 2015 - Dec 2019 · 4 yrs'])), ['Jane', 'Doe', 'Chief Technology Officer', 'New Co']);
+  // No kind of job on the line, so no employer is claimed; a one-word name still reads.
+  assert.deepEqual(readAs(slug, publicPage(slug, 'Madhuri', 'Founder',
+    ['Founder', 'Own Studio', '', '2022 - Present'])), ['Madhuri', '', 'Founder', '']);
+  // The name comes from the public page's own title when its heading is not painted.
+  assert.deepEqual(readAs(slug, pageDoc({
+    title: 'Jane Doe - Chief Technology Officer at New Co | LinkedIn',
+    head: [metaTag('og:title', 'Jane Doe'), metaTag('og:url', atProfile(slug) + 'details/experience/'),
+      el('link', { rel: 'canonical', href: atProfile(slug) + 'details/experience/' })],
+    body: [siteNav(true), el('main', {}, 'Loading')]
+  })), ['Jane', 'Doe', 'Chief Technology Officer', 'New Co']);
+});
+
+T('profile page state: a wall is known by where LinkedIn sent the tab, and by the page\'s own title', () => {
+  const state = (url, title, text = '') =>
+    onPage(url, { title, body: { innerText: text } }, () => readProfilePageState()).state;
+  // The sign-in wall a profile address is sent to, whatever words the page shows.
+  assert.equal(state('https://www.linkedin.com/authwall?trk=bf&sessionRedirect=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fjane-doe', 'LinkedIn'), 'authwall');
+  assert.equal(state('https://www.linkedin.com/uas/login?trk=login', 'LinkedIn'), 'authwall');
+  assert.equal(state('https://www.linkedin.com/checkpoint/lg/login-two-factor-verification?challengeId=abc', 'LinkedIn'), 'captcha');
+  // A sign-in or sign-up page that keeps the profile's address.
+  assert.equal(state(atProfile('jane-doe'), 'Sign Up | LinkedIn'), 'authwall');
+  assert.equal(state(atProfile('jane-doe'), 'LinkedIn Login, Sign in | LinkedIn'), 'authwall');
+  // A security check, and a missing profile.
+  assert.equal(state(atProfile('jane-doe'), 'Just a moment...'), 'captcha');
+  assert.equal(state(atProfile('jane-doe'), 'Page not found | LinkedIn'), 'not-found');
+  // A public profile still shows its own words: signed-out navigation and a
+  // sign-in prompt beside the profile are not a wall, and neither is a headline
+  // that happens to mention logging in.
+  assert.equal(state(atProfile('jane-doe'), 'Jane Doe - Head of Login Systems at Acme | LinkedIn', 'LinkedIn\nHome\nJoin now\nSign in'), 'ok');
+});
+
+await TA('worker: a profile that paints its person late is waited for, not reported empty', async () => {
+  const slug = 'jane-doe';
+  let probes = 0;
+  await withWorker({
+    respond: profileSite(() => ({ doc: ++probes <= 6
+      ? profilePage(slug, shell(slug))
+      : profilePage(slug, painted(slug, 'Jane Doe', 'Chief Technology Officer at Acme Corp')) })),
+    settings: plainSettings
+  }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem(slug)] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.profileState, 'read', 'the unpainted page was waited out, not read as a blank');
+    assert.equal(comp.people[0].name, 'Jane Doe');
+    assert.equal(comp.people[0].designation, 'Chief Technology Officer');
+    assert.equal(comp.name, 'Acme Corp');
+    assert.ok(probes > 6, 'the page was looked at again until it named someone: ' + probes);
+    const row = readCsv(buildCSV(w.store.job.results))[1];
+    assert.deepEqual([row[0], row[1], row[2], row[9]], ['Jane', 'Doe', 'Chief Technology Officer', atProfile(slug)]);
+  });
+});
+
+await TA('worker: a page that never shows the person keeps one honest row — the address held, every other cell blank, the reason and the next step said', async () => {
+  // One page that never paints; one whose heading is the sign-in button.
+  const quiet = (slug) => profilePage(slug, { title: 'LinkedIn', card: profileCard(slug, 'Sign in', 'Join LinkedIn'), signedOut: true });
+  await withWorker({
+    respond: profileSite((url) => ({ doc: url.endsWith('/in/junk-h1/') ? quiet('junk-h1') : profilePage('jane-doe', shell('jane-doe')) })),
+    settings: plainSettings
+  }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem('jane-doe'), profileItem('junk-h1')] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.deepEqual(w.store.job.results.map(c => c.profileState), ['unreadable', 'unreadable']);
+    for (const comp of w.store.job.results) {
+      assert.equal(comp.people.length, 1, 'one row per supplied address');
+      assert.equal(comp.people[0].name, '');
+      assert.equal(comp.people[0].url, comp.url);
+    }
+    const table = readCsv(buildCSV(w.store.job.results));
+    assert.equal(table.length, 3, 'two rows, plus the header');
+    assert.equal(table[0].join(','), CRM_EXPORT_HEADERS.join(','), 'the CSV contract is unchanged');
+    for (const row of table.slice(1)) {
+      assert.equal(row.length, 10);
+      assert.deepEqual(row.slice(0, 9), ['', '', '', '', '', '', '', '', ''], 'no cell holds a guess or the pasted line');
+      assert.ok(/^https:\/\/www\.linkedin\.com\/in\//.test(row[9]), row[9]);
+    }
+    const notes = companyNotices(w.store.job.results);
+    assert.deepEqual(notes, [atProfile('jane-doe'), atProfile('junk-h1')].map(url =>
+      'The profile page opened but showed no profile details (' + url + ') — the row keeps the address you supplied; ' +
+      'its other cells are not verified. Open the address yourself: if LinkedIn asks you to sign in, do that, then Refresh all.'));
+    assert.equal(w.store.job.attention, null, 'a page that showed nothing is not a wall for the others');
+  });
+});
+
+await TA('worker: a tab still showing the previous profile is never read as this person', async () => {
+  const previous = 'previous-person';
+  const earlier = profilePage(previous, painted(previous, 'Previous Person', 'Chief Executive Officer at Earlier Co'));
+  const slug = 'jane-doe';
+  let probes = 0;
+  await withWorker({
+    respond: profileSite(() => (++probes <= 3
+      ? { doc: earlier, finalUrl: atProfile(previous) }
+      : { doc: profilePage(slug, painted(slug, 'Jane Doe', 'Chief Technology Officer at Acme Corp')) })),
+    settings: plainSettings
+  }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem(slug)] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    const comp = w.store.job.results[0];
+    assert.equal(comp.profileState, 'read');
+    assert.equal(comp.people[0].name, 'Jane Doe');
+    assert.equal(comp.name, 'Acme Corp');
+    assert.ok(probes > 3, 'the earlier page was looked past: ' + probes);
+    assert.equal(JSON.stringify(w.store.job).includes('Previous Person'), false, 'nothing of the earlier page reached the results');
+  });
+});
+
+await TA('worker: the sign-in wall and the security check are known by where LinkedIn sent the tab, and two stop the rest', async () => {
+  const shellDoc = profilePage('x', shell('x'));
+  const landing = {
+    walled: 'https://www.linkedin.com/authwall?trk=bf&sessionRedirect=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fwalled%2F',
+    checked: 'https://www.linkedin.com/checkpoint/lg/login-two-factor-verification?challengeId=abc'
+  };
+  await withWorker({
+    respond: profileSite((url) => {
+      const slug = url.split('/in/')[1].replace(/\/$/, '');
+      return landing[slug] ? { doc: shellDoc, finalUrl: landing[slug] }
+        : { doc: profilePage(slug, painted(slug, 'Jane Doe', 'Chief Technology Officer at Acme Corp')) };
+    }),
+    settings: plainSettings
+  }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem('walled'), profileItem('checked'), profileItem('open')] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.deepEqual(w.store.job.results.map(c => c.profileState), ['authwall', 'captcha', 'blocked']);
+    assert.match(String(w.store.job.attention), /LinkedIn asked for a security check before showing profiles/);
+    const table = readCsv(buildCSV(w.store.job.results));
+    assert.equal(table.length, 4, 'one row per supplied address, plus the header');
+    for (const row of table.slice(1)) {
+      assert.deepEqual(row.slice(0, 9), ['', '', '', '', '', '', '', '', '']);
+      assert.ok(/^https:\/\/www\.linkedin\.com\/in\/(walled|checked|open)\/$/.test(row[9]), row[9]);
+    }
+  });
+});
+
+await TA('worker: a missing profile is that address\'s own outcome and does not hold the others back', async () => {
+  const gone = { title: 'Page not found | LinkedIn', body: { innerText: 'Page not found' }, querySelector: () => null, querySelectorAll: () => [] };
+  await withWorker({
+    respond: profileSite((url) => (/\/in\/gone-[12]\//.test(url) ? { doc: gone }
+      : { doc: profilePage('jane-doe', painted('jane-doe', 'Jane Doe', 'Chief Technology Officer at Acme Corp')) })),
+    settings: plainSettings
+  }, async (w) => {
+    await w.send({ type: 'start', items: [profileItem('gone-1'), profileItem('gone-2'), profileItem('jane-doe')] });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.deepEqual(w.store.job.results.map(c => c.profileState), ['not-found', 'not-found', 'read']);
+    assert.equal(w.store.job.results[2].people[0].name, 'Jane Doe', 'the third address is still read');
+    assert.equal(w.store.job.attention, null, 'two missing addresses are not a wall');
+    assert.equal(w.notes.includes('ls-profile'), false);
+    assert.match(companyNotices(w.store.job.results)[0], /^LinkedIn has no profile at this address \(https:\/\/www\.linkedin\.com\/in\/gone-1\/\)/);
+  });
+});
+
+await TA('worker: a heading that never renders still names the person — from the page\'s own title, its Open Graph title, or its Person block', async () => {
+  const read = async (slug, page) => {
+    let comp = null;
+    await withWorker({ respond: profileSite(() => ({ doc: page })), settings: plainSettings }, async (w) => {
+      await w.send({ type: 'start', items: [profileItem(slug)] });
+      await waitUntil(() => w.store.job && !w.store.job.running);
+      comp = w.store.job.results[0];
+    });
+    return comp;
+  };
+  // Only the tab's title names them.
+  const byTitle = await read('ronakdesai', profilePage('ronakdesai', {
+    title: '(1) Ronak Desai - Chief Executive Officer at Parle | LinkedIn', ogTitle: 'LinkedIn', signedOut: true }));
+  assert.equal(byTitle.profileState, 'read');
+  assert.equal(byTitle.people[0].name, 'Ronak Desai', 'named by the page\'s own title, never by the slug');
+  assert.equal(byTitle.people[0].designation, 'Chief Executive Officer');
+  assert.equal(byTitle.name, 'Parle');
+  const row = readCsv(buildCSV([byTitle]))[1];
+  assert.deepEqual([row[0], row[1], row[2], row[4], row[9]], ['Ronak', 'Desai', 'Chief Executive Officer', 'Parle', atProfile('ronakdesai')]);
+  // Only the Open Graph title names them.
+  const byOg = await read('navnitpandita', profilePage('navnitpandita', { title: 'LinkedIn', ogTitle: 'Navnit Pandita - Managing Director at Parle' }));
+  assert.equal(byOg.profileState, 'read');
+  assert.equal(byOg.people[0].name, 'Navnit Pandita');
+  // Only a Person block that names this very profile.
+  const sanjay = 'sanjay-joshi-parle-products';
+  const byData = await read(sanjay, profilePage(sanjay, { title: 'LinkedIn', ogTitle: 'LinkedIn',
+    person: { '@type': 'Person', name: 'Sanjay Joshi', jobTitle: 'President at Parle Products', mainEntityOfPage: { '@id': atProfile(sanjay) } } }));
+  assert.equal(byData.profileState, 'read');
+  assert.equal(byData.people[0].designation, 'President');
+  assert.equal(byData.name, 'Parle Products');
+  // A Person block for somebody else names nobody here: one row, the address, nothing else.
+  const stranger = await read(sanjay, profilePage(sanjay, { title: 'LinkedIn', ogTitle: 'LinkedIn',
+    person: { '@type': 'Person', name: 'Someone Else', url: atProfile('someone-else') } }));
+  assert.equal(stranger.profileState, 'unreadable', 'a stranger\'s Person block is never this person');
+  const blank = readCsv(buildCSV([stranger]));
+  assert.equal(blank.length, 2);
+  assert.deepEqual(blank[1].slice(0, 9), ['', '', '', '', '', '', '', '', '']);
+  assert.equal(blank[1][9], atProfile(sanjay));
+});
+
+await TA('worker: a profile may present one name-word, or a name in another alphabet', async () => {
+  const read = async (slug, name, headline) => {
+    let comp = null;
+    await withWorker({ respond: profileSite(() => ({ doc: profilePage(slug, painted(slug, name, headline)) })), settings: plainSettings }, async (w) => {
+      await w.send({ type: 'start', items: [profileItem(slug)] });
+      await waitUntil(() => w.store.job && !w.store.job.running);
+      comp = w.store.job.results[0];
+    });
+    return [comp, readCsv(buildCSV([comp]))[1]];
+  };
+  const [madhuri, row] = await read('madhuri', 'Madhuri', 'Founder at Madhuri Films');
+  assert.equal(madhuri.profileState, 'read');
+  assert.equal(madhuri.people[0].name, 'Madhuri', 'a single-word name is a name');
+  assert.deepEqual([row[0], row[1], row[2], row[4]], ['Madhuri', '', 'Founder', 'Madhuri Films']);
+  const [ronak, devanagari] = await read('ronak-desai', 'रोनक देसाई', 'Chief Executive Officer at Parle');
+  assert.equal(ronak.people[0].name, 'रोनक देसाई', 'a name in any alphabet is a name');
+  assert.deepEqual([devanagari[0], devanagari[1]], ['रोनक', 'देसाई']);
+});
+
+// ---- the table and the file: one row model -------------------------------------
+
+T('table and file: the ten cells on screen are the CSV\'s own, and a supplied profile address is never COMPANY_NAME', () => {
+  const url = atProfile('jane-doe');
+  const person = { name: 'Jane Doe', designation: 'Chief Technology Officer', url };
+  // The profile named no employer LeadScout could confirm: blank, never the address.
+  const unnamed = { type: 'profile', input: url, url, name: '', people: [person] };
+  assert.equal(crmRowCells(person, unnamed)[4], '');
+  // A company record may still fall back to its typed line.
+  const typed = { type: 'name', input: 'Acme Corp', name: '', people: [{ name: 'Ann Lee', designation: 'CTO', url: '' }] };
+  assert.equal(crmRowCells(typed.people[0], typed)[4], 'Acme Corp');
+  // For every record, the cells the grid fills from are the row the CSV writes.
+  const confirmed = { ...unnamed, name: 'Acme Corp', size: '51-200 employees', country: 'India', industry: 'Software', website: 'https://www.acme.example/' };
+  const mixed = [unnamed, typed, confirmed];
+  const sorted = [...mixed].sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  assert.deepEqual(sorted.flatMap(c => exportablePeople(c).map(p => crmRowCells(p, c))), readCsv(buildCSV(mixed)).slice(1));
+  // A pasted line, whatever its form, never reaches the cell.
+  const tableRow = { ...unnamed, input: 'Jane Doe | https://www.linkedin.com/in/jane-doe/' };
+  assert.equal(crmRowCells(person, tableRow)[4], '');
+});
+
+T('notices: a read profile that named no company says so — its pasted address is never taken for a name', () => {
+  const url = atProfile('navnit-pandita');
+  const read = { type: 'profile', input: url, url, name: '', status: 'done', profileState: 'read',
+    people: [{ name: 'Navnit Pandita', designation: 'Consultant', url }] };
+  assert.deepEqual(companyNotices([read]),
+    ['The profile at ' + url + ' names no current company LeadScout could confirm, so the company cells are left blank.']);
+  const unreadable = { ...read, profileState: 'unreadable', people: [{ name: '', designation: '', url }] };
+  assert.match(companyNotices([unreadable])[0], /^The profile page opened but showed no profile details \(/);
+});
+
+T('wording: a run of supplied profiles is never called companies', () => {
+  const company = { type: 'name' };
+  const profile = { type: 'profile' };
+  assert.equal(batchLabel([company, company]), 'companies');
+  assert.equal(batchLabel([profile, profile, profile]), 'profiles');
+  assert.equal(batchLabel([company, profile]), 'items');
+  assert.equal(batchLabel([]), 'companies');
 });
 
 // ---- designation filter: what a job title names --------------------------------

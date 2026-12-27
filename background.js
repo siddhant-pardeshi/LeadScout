@@ -1176,25 +1176,45 @@ async function researchCompany(item, idx) {
 /** Profiles in a row that may hit a LinkedIn wall before the rest wait for one. */
 const PROFILE_WALL_LIMIT = 2;
 
+// A profile page can load as a shell and paint the person afterwards; reading
+// once after a fixed beat made a readable page look like it "named nobody".
+// The reader waits, within a hard bound, until this profile's person is on the
+// page — and reports the sign-in wall, the security check, the missing page or
+// another page it landed on as soon as it sees one.
+const PROFILE_READ_ROUNDS = 16;    // about 12 s in all, with the 800 ms beat
+const PROFILE_READ_POLL_MS = 800;
+const PROFILE_MISMATCH_ROUNDS = 4; // about 2.5 s elsewhere before it is final
+
 async function readProfilePage(url) {
   const tabId = await ensureTab('li', url);
   await waitForTabLoad(tabId, 28000);
-  await sleep(1400);
   const probe = async (func) => {
     try {
       const frames = await chrome.scripting.executeScript({ target: { tabId }, func });
       return frames && frames[0] && frames[0].result;
     } catch (e) { return null; }
   };
-  const state = await probe(readProfilePageState);
-  if (!state) return { state: 'unreadable' };
-  if (state.state !== 'ok') return { state: state.state };
-  // The page reached must be the profile asked for; a redirect to another
-  // profile is not this person.
-  if (linkedinUrlForExport(state.url || url) !== url) return { state: 'mismatch' };
-  const page = await probe(extractPageLeads);
-  if (!page || !Array.isArray(page.rows) || !page.rows.length) return { state: 'unreadable' };
-  return { state: 'ok', row: page.rows[0] || {} };
+  let away = 0;   // consecutive reads from a page that is not this profile's
+  for (let round = 0; round < PROFILE_READ_ROUNDS; round++) {
+    if (round) await sleep(PROFILE_READ_POLL_MS);
+    const state = await probe(readProfilePageState);
+    if (!state) return { state: 'unreadable' };
+    if (state.state !== 'ok') return { state: state.state };   // authwall | captcha | not-found
+    // Only this profile's own page is read. A reused tab can still be on its
+    // last page for a moment; an address that settles elsewhere is not this person.
+    const here = linkedinUrlForExport(state.url || '');
+    if (here !== url) {
+      away += 1;
+      if (away >= PROFILE_MISMATCH_ROUNDS) return { state: 'mismatch' };
+      continue;
+    }
+    away = 0;
+    const page = await probe(extractPageLeads);
+    const row = page && Array.isArray(page.rows) &&
+      page.rows.find(r => (r && (r.firstName || r.lastName)) ? r : null);
+    if (row) return { state: 'ok', row };
+  }
+  return { state: 'unreadable' };
 }
 
 function profileWallMessage(state) {
@@ -1272,16 +1292,20 @@ async function researchProfile(item) {
       } else {
         person.profileState = 'unreadable';
       }
-    } else if (read.state === 'unreadable' || read.state === 'mismatch') {
+    } else if (read.state === 'authwall' || read.state === 'captcha') {
+      // LinkedIn is not showing profiles to this browser session. Two in a row
+      // and the rest wait for the sign-in instead of meeting the same wall.
       person.profileState = read.state;
-    } else {
-      person.profileState = read.state;           // authwall | captcha | not-found
       S.profileWalls = (S.profileWalls || 0) + 1;
       if (S.profileWalls >= PROFILE_WALL_LIMIT && !S.profileStop) {
         S.profileStop = true;
         S.job.attention = profileWallMessage(read.state);
         notify('ls-profile', 'LinkedIn profiles paused', S.job.attention);
       }
+    } else {
+      // unreadable | mismatch | not-found: this address's own outcome, which
+      // says nothing about the next one, so it never holds the others back.
+      person.profileState = read.state;
     }
   }
   comp.profileState = person.profileState;
@@ -1375,8 +1399,8 @@ const PROFILE_OUTCOME_TEXT = {
   profile_authwall: 'LinkedIn asked you to sign in before showing this profile',
   profile_captcha: 'LinkedIn asked for a security check before showing this profile',
   'profile_not-found': 'LinkedIn has no profile at this address',
-  profile_mismatch: 'LinkedIn opened a different profile at this address',
-  profile_unreadable: 'The profile page loaded but named nobody',
+  profile_mismatch: 'LinkedIn opened a different page at this address',
+  profile_unreadable: 'The profile page opened but showed no profile details. Open the address yourself: if LinkedIn asks you to sign in, do that, then Refresh all',
   profile_blocked: 'LinkedIn had already asked for a sign-in or a check, so this profile was not opened'
 };
 
@@ -1430,8 +1454,10 @@ async function pump() {
       S.job.running = false;
       S.job.finishedAt = Date.now();
       const done = S.job.queue.filter(q => q.status === 'done').length;
+      // Profile records are not companies; the completion line names what ran.
+      const profiles = S.job.queue.filter(q => q.type === 'profile').length;
       notify('ls-done', 'LeadScout finished',
-        done + ' of ' + S.job.queue.length + ' companies researched. Open LeadScout to download the CSV.');
+        done + ' of ' + S.job.queue.length + (profiles ? ' items' : ' companies') + ' researched. Open LeadScout to download the CSV.');
       stopHeartbeat();
       await closeWorkerTabs();
       await persist();

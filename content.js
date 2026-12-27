@@ -153,29 +153,141 @@ export function extractPageLeads(options = {}) {
 
   // ------------------------------------------------------- A. LI profile ----
   if (isLinkedIn && /^\/in\//i.test(path)) {
+    // The profile's own address: its root, whatever sub-page of it is open. The
+    // slug is only ever compared with another address — never read as a name.
+    const profileUrl = ('https://www.linkedin.com' + (path.match(/^\/in\/[^/?#]+/i) || [''])[0]).toLowerCase() + '/';
+    // Whether a structured-data field is the address of this very profile. Only
+    // a whole address counts: a missing or bare value resolved against the
+    // page would always land on this profile and so prove nothing.
+    const isThisProfile = (value) => {
+      if (typeof value !== 'string' || !value) return false;
+      let u;
+      try { u = new URL(value); } catch (e) { return false; }
+      return (profileFrom(u.href) || '').toLowerCase() === profileUrl;
+    };
+    // A name as a profile presents it: one word or several, in any language's
+    // letters, with accents, hyphens and apostrophes. A headline ("Chief
+    // Technology Officer at Acme"), a link, a button or a page title is not.
+    const GENERIC_TITLE = /^(?:linkedin|sign ?up|sign ?in|log ?in|login|join linkedin|join now|access denied|not found|error|unauthorized|security verification|just a moment|feed|home|mynetwork|my network|jobs|notifications|messaging|search|people also viewed|privacy|terms|cookie|community guidelines|help center|directory|something went wrong)\b/i;
+    const pronounRe = /\s*\((?:she|he|they|any|his|her|their|hers|him)[^()]{0,12}\)\s*$/i;
+    const asName = (value) => {
+      const s = clean(value).replace(pronounRe, '');
+      if (!s || s.length < 2 || s.length > 80) return '';
+      if (GENERIC_TITLE.test(s) || NAME_STOP.test(s) || SECTION_HEAD.test(s)) return '';
+      if (/https?:\/\/|linkedin|[,;:!?()>|•·]|\s(?:at|@)\s|\d/i.test(s)) return '';
+      const words = s.split(/\s+/);
+      if (words.length > 8) return '';
+      return words.every(w => /^[\p{L}\p{M}][\p{L}\p{M}'’.-]*$/u.test(w)) ? s : '';
+    };
     const h1 = document.querySelector('main h1') || document.querySelector('h1');
-    const name = linesOf(h1)[0] || '';
+    let name = asName(linesOf(h1)[0] || '');
+    const fromHeader = !!name;
+    let titleHeadline = '';   // the words after the name in the page's title
+
+    if (!name) {
+      // The heading had not been painted. Only sources that identify this same
+      // profile are read: the profile's own title or Open Graph title, or a
+      // Person block that names this profile. The address's slug is never a
+      // source, and a page that declares another profile names nobody here.
+      const meta = (sel) => {
+        const e = document.querySelector(sel);
+        return e ? String(e.content || e.getAttribute('content') || e.href || e.getAttribute('href') || '') : '';
+      };
+      const elsewhere = [meta('meta[property="og:url"]'), meta('link[rel="canonical"]')].some(v => {
+        try {
+          const u = new URL(v, location.href);
+          return /(^|\.)linkedin\.com$/i.test(u.hostname) && /^\/(?:in|pub)\//i.test(u.pathname) && !isThisProfile(u.href);
+        } catch (e) { return false; }
+      });
+      if (!elsewhere) {
+        // "Name - Headline | LinkedIn", as the browser tab shows it.
+        const titleParts = (raw) => {
+          const t = clean(raw).replace(/^\(\d+\)\s*/, '').replace(/\s*\|\s*linkedin\b.*$/i, '');
+          const m = t.match(/^(.*?)\s+-\s+(.+)$/);
+          return m ? { name: clean(m[1]), rest: clean(m[2]) } : { name: t, rest: '' };
+        };
+        const og = document.querySelector('meta[property="og:title"]');
+        for (const raw of [document.title || '', og ? String(og.content || og.getAttribute('content') || '') : '']) {
+          const parts = titleParts(raw);
+          name = asName(parts.name);
+          if (name) { titleHeadline = parts.rest; break; }
+        }
+        if (!name) {
+          // A Person block that states which profile it describes.
+          const mine = typed('Person').find(n => [n.url, n['@id'], n.mainEntityOfPage]
+            .concat(Array.isArray(n.sameAs) ? n.sameAs : (n.sameAs ? [n.sameAs] : []))
+            .some(u => isThisProfile(typeof u === 'object' && u ? u['@id'] : u)));
+          if (mine) {
+            name = asName(mine.name);
+            if (name && typeof mine.jobTitle === 'string') titleHeadline = clean(mine.jobTitle);
+          }
+        }
+      }
+    }
+    // Nobody named means the page has nothing to offer yet: the caller waits,
+    // or reports the page unreadable. A row without a person is never written.
+    if (!name) return { context: 'profile', pageUrl: location.href, title: clean(document.title), rows: [] };
+
+    const startsWithName = (t) => {
+      const low = t.toLowerCase();
+      return [name.toLowerCase() + ' ', name.toLowerCase() + '·', name.toLowerCase() + '|', name.toLowerCase() + '•']
+        .some(start => low.startsWith(start));
+    };
+    const headlineOk = (t) =>
+      !!t && t.length >= 3 && t.length <= 220 && t !== name && !startsWithName(t) &&
+      !/^(?:contact info|followers?|connections?|message|connect|pending|follow(?:ing)?|more|report|block|save|remove|share|print|send|invite|recommend|endorse|add profile section|open to|featured|analytics|tools|resources)$/i.test(t) &&
+      (ROLE_HINT.test(t) || /\s(?:at|@)\s/.test(t));
     let headline = '';
-    if (h1) {
+    if (fromHeader && h1) {
       const scope = h1.closest('section') || h1.parentElement;
-      const candidates = scope ? [...scope.querySelectorAll('div, p, span')] : [];
-      headline = candidates.map(textOf).find(t =>
-        t && t.length >= 12 && t.length <= 220 && !t.includes(name) &&
-        !/^(contact info|followers?|connections?|message|connect|more)$/i.test(t) &&
-        (ROLE_HINT.test(t) || /\s(?:at|@)\s/.test(t))) || '';
+      headline = (scope ? [...scope.querySelectorAll('div, p, span, h2, h3')] : []).map(textOf).find(headlineOk) || '';
+    }
+    // The words after the name in the tab's title are the person's headline too.
+    if (!headline && headlineOk(titleHeadline)) headline = titleHeadline;
+    if (!headline) {
+      // The profile's own card, at the top of the page: a role-like line there
+      // is the person's current headline. Nothing below that card is read.
+      const card = (h1 && h1.closest('section')) || document.querySelector('main section') || document.querySelector('main') || document.body;
+      headline = linesOf(card).slice(0, 12).find(headlineOk) || '';
+    }
+
+    // The topmost Experience entry only, and only while its dates have no end.
+    // LinkedIn marks each value with a hidden label ("Company name", "Employment
+    // duration") that the rendered text glues to it: the label goes, the value stays.
+    const LABEL = /^(?:company name|company short name|employment duration|dates|start date|end date|title|position|employment type|company location|description)\s*/i;
+    const EMPLOYMENT_KIND = /^(?:full-?time|part-?time|self-?employed|freelance|contract|internship|apprenticeship|seasonal)\b/i;
+    const entryLines = (node) => linesOf(node).map(l => clean(l.replace(LABEL, ''))).filter(Boolean);
+    const companyNameIn = (link) => {
+      const own = entryLines(link).filter(l => l.length > 1);
+      const img = link.querySelector('img[alt]');
+      return own[0] || (img ? clean(img.getAttribute('alt')) : '') || clean(link.getAttribute('aria-label') || '');
+    };
+    let company = companyIn(headline);
+    let designation = company ? clean(headline.replace(/\s+(?:at|@)\s+.*$/i, '')) : headline;
+    if (!company || !designation) {
+      const exp = [...document.querySelectorAll('section')].find(s => /^experience$/i.test(textOf(s.querySelector('h2, h3'))));
+      const entry = exp ? exp.querySelector('li') : null;
+      const lines = entry ? entryLines(entry) : [];
+      const dated = lines.filter(l => /\b(?:19|20)\d{2}\b/.test(l));
+      if (entry && (!dated.length || dated.some(l => /\bpresent\b/i.test(l)))) {
+        const link = [...entry.querySelectorAll('a[href*="/company/"]')].find(a => companyNameIn(a));
+        if (!company && link) company = companyNameIn(link);
+        // The public page names the employer without a link, on one line with
+        // its kind of employment: "Acme Corp · Full-time". What follows the dot
+        // is the kind of job, never part of the name.
+        if (!company) {
+          const parts = lines.map(l => l.split(/\s+[·•|]\s+/))
+            .find(p => p.length >= 2 && p[0].length > 1 && p[0] !== designation && EMPLOYMENT_KIND.test(p[1]));
+          if (parts) company = parts[0];
+        }
+        if (!designation) designation = lines.find(l => headlineOk(l) && l !== company && l.length <= 120) || '';
+      }
     }
     const topText = textOf((document.querySelector('main') || document.body)).slice(0, 1200);
-    let company = companyIn(headline);
-    if (!company) {
-      const exp = [...document.querySelectorAll('section')].find(s => /^experience$/i.test(textOf(s.querySelector('h2, h3'))));
-      const link = exp ? exp.querySelector('a[href*="/company/"]') : null;
-      if (link) company = linesOf(link)[0] || '';
-    }
-    const profileUrl = 'https://www.linkedin.com' + path.replace(/\/+$/, '') + '/';
     add({
       firstName: splitName(name).firstName,
       lastName: splitName(name).lastName,
-      designation: companyIn(headline) ? clean(headline.replace(/\s+(?:at|@)\s+.*$/i, '')) : headline,
+      designation,
       email: emailIn(topText),
       company,
       companySize: '',

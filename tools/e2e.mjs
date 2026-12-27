@@ -122,6 +122,60 @@ const keySettings = (serper) => ({
   searchHost: 'www.bing.com', searchProvider: 'serper', theme: 'dark'
 });
 
+// A finished run of three pasted profile addresses, as the worker writes it:
+// one named an employer whose company page was read, one named none, and one
+// showed no profile at all. Everything in it is fictional — sample handles and
+// a reserved domain.
+const PROFILE_URLS = [
+  'https://www.linkedin.com/in/ronak-desai-59446516/',
+  'https://www.linkedin.com/in/navnit-pandita-59446516/',
+  'https://www.linkedin.com/in/sanjay-joshi-59446516/'
+];
+const profilePerson = (url, over = {}) => ({
+  name: '', designation: '', url, handle: url.split('/in/')[1].replace(/\/$/, ''),
+  urlVerified: false, linkedinSource: 'supplied', currentEmployer: 'profile',
+  source: 'linkedin-profile', sourceType: 'profile', confidence: 0, cat: 'Other', pri: 5, score: 0,
+  profileState: 'read', ...over
+});
+const profileRecord = (id, url, over = {}) => ({
+  id, input: url, type: 'profile', slug: 'in/' + url.split('/in/')[1], url,
+  name: '', industry: '', size: '', hq: '', website: '', websiteSource: '', country: '',
+  factSource: 'none', aiDropped: 0, status: 'done', error: '', finishedAt: 2,
+  discovery: { resolve: { attempts: 0, resolved: 0, state: 'none' } }, outcome: '', reviewReason: '', reviewDetail: '',
+  profileState: 'read', companyAmbiguous: null, linkedinState: 'none', people: [], ...over
+});
+const PROFILE_JOB = {
+  running: false, paused: false, cursor: 3, doneCount: 3, perCompanyMs: 900,
+  startedAt: 1, finishedAt: 2, updatedAt: 3, attention: null,
+  queue: PROFILE_URLS.map((url, i) => ({ id: 'p' + (i + 1), type: 'profile', slug: 'in/' + url.split('/in/')[1],
+    name: null, input: url, status: 'done', error: '' })),
+  results: [
+    profileRecord('p1', PROFILE_URLS[0], {
+      name: 'Parle Products', industry: 'Food & Beverages', size: '10,001+ employees', country: 'India',
+      website: 'https://www.parle.example', websiteSource: 'linkedin', factSource: 'linkedin', linkedinState: 'ok',
+      people: [profilePerson(PROFILE_URLS[0], { name: 'Ronak Desai', designation: 'Chief Executive Officer', confidence: 0.8 })]
+    }),
+    profileRecord('p2', PROFILE_URLS[1], {
+      people: [profilePerson(PROFILE_URLS[1], { name: 'Navnit Pandita', designation: 'Consultant', confidence: 0.8 })]
+    }),
+    profileRecord('p3', PROFILE_URLS[2], {
+      profileState: 'unreadable', people: [profilePerson(PROFILE_URLS[2], { profileState: 'unreadable' })]
+    })
+  ]
+};
+/** What each profile row must show, keyed by the address it keeps: the pasted line is never COMPANY_NAME. */
+const PROFILE_ROWS = {
+  [PROFILE_URLS[0]]: ['Ronak', 'Desai', 'Chief Executive Officer', '', 'Parle Products', '10,001+ employees', 'India', 'Food & Beverages', 'parle.example', PROFILE_URLS[0]],
+  [PROFILE_URLS[1]]: ['Navnit', 'Pandita', 'Consultant', '', '', '', '', '', '', PROFILE_URLS[1]],
+  [PROFILE_URLS[2]]: ['', '', '', '', '', '', '', '', '', PROFILE_URLS[2]]
+};
+/** The on-screen rows against the CSV's, row for row by the address each keeps. */
+const profileRowsMatch = (rows, csvText) => {
+  const file = parseCsv(csvText).slice(1);
+  return rows.length === Object.keys(PROFILE_ROWS).length && file.length === rows.length &&
+    rows.every(r => same(r, PROFILE_ROWS[r[9]]) && same(file.find(f => f[9] === r[9]), r));
+};
+
 // The rows the download must contain, in order.
 // Rows come out by company name, then by priority and score: P1 before P2.
 // The grid lists people only — a company without one writes no row at all.
@@ -923,6 +977,40 @@ try {
 
   check('popup: the research job in storage was not altered by exporting',
     same((await popup.eval('chrome.storage.local.get("job").then(v => v.job.results.length)')), 3));
+
+  // ---- a run of pasted profile addresses: the grid never shows one as a company ----
+  await popup.eval('chrome.storage.local.set(' + JSON.stringify({ job: PROFILE_JOB }) + ')');
+  await popup.reload();
+  await sleep(500);
+  s = await popup.eval(tableState);
+  const profileChrome = await popup.eval(`(() => ({
+    done: document.getElementById('doneBanner').textContent.replace(/\\s+/g, ' ').trim(),
+    tile: document.getElementById('statItemsKind').textContent,
+    notices: [...document.querySelectorAll('#resNotice li')].map(li => li.textContent)
+  }))()`);
+  check('popup: a profile run is finished as "3 of 3 profiles" and its tile is named for what it counts',
+    /Finished — 3 of 3 profiles · 3 people \(0 verified\)/.test(profileChrome.done) && profileChrome.tile === 'Profiles' &&
+    !/compan/i.test(profileChrome.done + s.summary + profileChrome.tile),
+    JSON.stringify(profileChrome) + '\nsummary: ' + s.summary);
+  check('popup: each profile row keeps its address and holds only what was evidenced — a pasted line is never COMPANY_NAME',
+    s.rows.length === 3 && s.rows.every(r => same(r, PROFILE_ROWS[r[9]])) && s.rows.every(r => !/linkedin\.com\/in\//.test(r[4])),
+    JSON.stringify(s.rows) + '\ncompanies: ' + JSON.stringify(s.rows.map(r => r[4])));
+  check('popup: the profile that named no company says so, and the unreadable one says what to do next',
+    profileChrome.notices.some(n => /names no current company LeadScout could confirm/.test(n) && n.includes(PROFILE_URLS[1])) &&
+    profileChrome.notices.some(n => n.startsWith('The profile page opened but showed no profile details (' + PROFILE_URLS[2] + ')') &&
+      /if LinkedIn asks you to sign in, do that, then Refresh all\./.test(n)),
+    JSON.stringify(profileChrome.notices));
+  await popup.shot(join(qaDir, 'e2e-popup-profiles.png'));
+  await popup.eval(HOOKS);
+  await popup.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await popup.eval('window.__t');
+  check('popup: the profile CSV holds exactly the rows on screen, ten cells each',
+    t.downloads.length === 1 && profileRowsMatch(s.rows, t.downloads[0]), JSON.stringify(t.downloads));
+  // Put the company job back for the pages that follow.
+  await popup.eval('chrome.storage.local.set(' + JSON.stringify({ job: SEED_JOB }) + ')');
+  await popup.reload();
+  await sleep(400);
   check('popup: no uncaught page errors', popup.errors.length === 0, popup.errors.join('\n'));
   await popup.close();
 
@@ -1027,6 +1115,29 @@ try {
   control = await results.eval(findMissingState);
   check('results: when the lookup ends the open page follows storage by itself',
     control.button === false && /2 people have no LinkedIn URL/.test(control.note), JSON.stringify(control));
+
+  // ---- the same run of pasted profile addresses on this page ----
+  // A finished run is read when the page opens; nothing polls for one.
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: PROFILE_JOB }) + ')');
+  await results.reload();
+  await sleep(500);
+  s = await results.eval(tableState);
+  const resultsNotices = await results.eval(`[...document.querySelectorAll('#resNotice li')].map(li => li.textContent)`);
+  check('results: a profile run is summarised as people and profiles, never as companies, and each row reads like its CSV row',
+    s.rows.length === 3 && s.rows.every(r => same(r, PROFILE_ROWS[r[9]])) && /^3 people · 0 verified · 3 profiles$/.test(s.summary),
+    JSON.stringify(s.rows) + '\nsummary: ' + s.summary);
+  check('results: the profile without a company and the unreadable one each say why, with the next step',
+    resultsNotices.some(n => /names no current company LeadScout could confirm/.test(n) && n.includes(PROFILE_URLS[1])) &&
+    resultsNotices.some(n => n.startsWith('The profile page opened but showed no profile details (' + PROFILE_URLS[2] + ')') &&
+      /if LinkedIn asks you to sign in, do that, then Refresh all\./.test(n)),
+    JSON.stringify(resultsNotices));
+  await results.shot(join(qaDir, 'e2e-results-profiles.png'));
+  await results.eval(HOOKS);
+  await results.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await results.eval('window.__t');
+  check('results: the profile CSV holds exactly the rows on screen, and no pasted address sits in COMPANY_NAME',
+    t.downloads.length === 1 && profileRowsMatch(s.rows, t.downloads[0]), JSON.stringify(t.downloads));
 
   check('results: no uncaught page errors', results.errors.length === 0, results.errors.join('\n'));
   await results.close();

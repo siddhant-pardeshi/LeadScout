@@ -1,7 +1,7 @@
 // LeadScout — popup controller (part 1: helpers, state, progress)
 
-import { DEFAULT_SETTINGS, parseCompanyInput, describeInputIssues, companyNotices, inputSummary, buildCSV, exportRowCount, fmtEta, exportablePeople, CRM_EXPORT_HEADERS,
-  splitProspectName, linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
+import { DEFAULT_SETTINGS, parseCompanyInput, describeInputIssues, companyNotices, inputSummary, batchLabel, buildCSV, exportRowCount, fmtEta, exportablePeople, CRM_EXPORT_HEADERS,
+  crmRowCells, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { KEY_PROVIDERS, KEY_LABELS, normalizeKeyMeta, keyStatus, fmtDate, localDateStr, isDateStr } from './lib/keys.js';
 import { activeSearchProvider, SEARCH_PROVIDERS } from './lib/search.js';
@@ -232,7 +232,11 @@ function renderProgress() {
   }
   $('statPeople').textContent = String(peopleN);
   $('statVerified').textContent = String(verifiedN);
+  // The third tile counts finished queue items and is named for what they are:
+  // a pasted profile address is not a company.
   $('statCompanies').textContent = String(done);
+  const kindTile = $('statItemsKind');
+  if (kindTile) kindTile.textContent = { companies: 'Companies', profiles: 'Profiles', items: 'Items' }[batchLabel(job.queue)];
   $('statRemaining').textContent = String(remaining);
 
   const banner = $('attentionBanner');
@@ -245,8 +249,8 @@ function renderProgress() {
 
   const doneB = $('doneBanner');
   if (!job.running && !job.paused && job.finishedAt && total > 0) {
-    doneB.textContent = '✓ Finished — ' + done + ' of ' + total +
-      ' companies · ' + peopleN + ' people (' + verifiedN + ' verified). Export below.';
+    doneB.textContent = '✓ Finished — ' + done + ' of ' + total + ' ' + batchLabel(job.queue) +
+      ' · ' + peopleN + ' people (' + verifiedN + ' verified). Export below.';
     doneB.classList.remove('hidden');
   } else {
     doneB.classList.add('hidden');
@@ -310,9 +314,19 @@ function flattenRows() {
  * COMPANY_NAME holds the company's name and nothing else. The shortcut to its
  * LinkedIn page stays clickable but carries no text, so the cell reads exactly
  * like the value written to the CSV.
+ *
+ * @param name the cell's text, which is the CSV's own (crmRowCells)
  */
-function companyCell(comp) {
-  const td = tdText(comp.name || comp.input || '', 'co');
+function companyCell(comp, name) {
+  // A profile record's typed line is a pasted address; the row model never lets
+  // it into COMPANY_NAME, and so the cell shows the confirmed current employer
+  // or nothing.
+  const isProfile = comp.type === 'profile';
+  const td = tdText(name, 'co');
+  if (isProfile) {
+    if (!name) td.title = 'The profile named no company LeadScout could confirm, so this cell is blank.';
+    return td;
+  }
   if (comp.url && /^https?:\/\//i.test(comp.url)) {
     const link = document.createElement('a');
     link.className = 'co-link';
@@ -461,21 +475,22 @@ function renderResults(force) {
 
     const p = r.p;
     const c = r.comp;
-    const name = splitProspectName(p.name);
+    // The ten cells are the CSV's own (crmRowCells): what is on screen is what
+    // the file holds — a value, or an empty cell.
+    const cells = crmRowCells(p, c);
 
-    tr.appendChild(tdText(name.firstName, 'nm'));
-    tr.appendChild(tdText(name.lastName, 'nm'));
+    tr.appendChild(tdText(cells[0], 'nm'));
+    tr.appendChild(tdText(cells[1], 'nm'));
 
     const tdD = document.createElement('td');
     tdD.className = 'ds';
-    tdD.textContent = p.designation || '';
+    tdD.textContent = cells[2];
     tr.appendChild(tdD);
 
-    // What is on screen is what the CSV holds: a value, or an empty cell.
     const tdE = document.createElement('td');
-    tdE.className = 'est-mail';
-    if (p.email) {
-      tdE.textContent = p.email;
+    if (cells[3]) {
+      tdE.className = 'est-mail';
+      tdE.textContent = cells[3];
       tdE.title = p.emailStatus || 'Email status unavailable';
     } else {
       tdE.className = 'blank';
@@ -483,20 +498,20 @@ function renderResults(force) {
     }
     tr.appendChild(tdE);
 
-    const tdCo = companyCell(c);
+    const tdCo = companyCell(c, cells[4]);
     if (c.aiNote) tdCo.title = c.aiNote;
     const rTitle = resolveTitle(c);
     if (rTitle) tdCo.title = (tdCo.title ? tdCo.title + ' · ' : '') + rTitle;
     tr.appendChild(tdCo);
 
-    tr.appendChild(tdText(c.size || '', 'ds'));
-    tr.appendChild(tdText(c.country || '', 'ds'));
-    tr.appendChild(tdText(c.industry || '', 'ds'));
-    tr.appendChild(tdText(websiteNameForExport(c.website), 'ds'));
+    tr.appendChild(tdText(cells[5], 'ds'));
+    tr.appendChild(tdText(cells[6], 'ds'));
+    tr.appendChild(tdText(cells[7], 'ds'));
+    tr.appendChild(tdText(cells[8], 'ds'));
 
     // The cell shows the profile address itself, as the CSV writes it. A blank
     // one says why in its tooltip; it is never filled with a guess.
-    const profileUrl = linkedinUrlForExport(p.url);
+    const profileUrl = cells[9];
     const tdL = document.createElement('td');
     tdL.className = 'url';
     if (profileUrl) {
@@ -586,8 +601,8 @@ async function doStart() {
     return;
   }
   const leftOut = parsed.invalid.length;
-  const mixed = parsed.items.some(i => i.type === 'profile');
-  toast((mixed ? 'Working on ' : 'Researching ') + res.count + (mixed ? ' items' : ' companies') + '\u2026' + (leftOut
+  const kind = batchLabel(parsed.items);
+  toast((kind === 'companies' ? 'Researching ' : 'Working on ') + res.count + ' ' + kind + '\u2026' + (leftOut
     ? ' ' + leftOut + (leftOut === 1 ? ' line was' : ' lines were') + ' left out \u2014 see the note under the box.' : ''),
     leftOut ? 5000 : 1800);
   await loadState();
@@ -628,7 +643,7 @@ async function doRetryFailed() {
     status: 'queued', error: ''
   }));
   await sendMsgRetry({ type: 'start', items: requeued });
-  toast('Retrying ' + requeued.length + ' failed companies');
+  toast('Retrying ' + requeued.length + ' failed ' + batchLabel(requeued));
   await loadState();
   startPolling();
 }
@@ -645,7 +660,7 @@ async function doRefreshAll() {
     status: 'queued', error: ''
   }));
   await sendMsgRetry({ type: 'start', items: requeued });
-  toast('Refreshing ' + requeued.length + ' companies with latest data…');
+  toast('Refreshing ' + requeued.length + ' ' + batchLabel(requeued) + ' with latest data…');
   await loadState();
   startPolling();
 }

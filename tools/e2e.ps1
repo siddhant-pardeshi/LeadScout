@@ -20,11 +20,18 @@ $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 # Google Chrome no longer allows --load-extension on the command line (its own
 # log says "--disable-extensions-except is not allowed in Google Chrome"), so
 # Edge — or a Chromium build — is the browser this check runs in.
+# A machine (or a sandboxed shell) without ProgramFiles(x86) in its environment
+# must not crash the launcher before -Browser is even looked at.
+$edgeX86 = if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe' } else { $null }
+$edgeX64 = if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe' } else { $null }
+$localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA }
+    elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'AppData\Local' }
+    else { $null }
 $chromium = @(
-    (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
-    (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
-    (Join-Path $env:LOCALAPPDATA 'Chromium\Application\chrome.exe')
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $edgeX86,
+    $edgeX64,
+    $(if ($localAppData) { Join-Path $localAppData 'Chromium\Application\chrome.exe' })
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 if ($Browser) { $order = @($Browser) }
 elseif ($chromium) { $order = @($chromium) }
@@ -68,7 +75,8 @@ foreach ($candidate in $attempts) {
     # service workers running at all.
     $commandLine = '"' + $candidate + '" ' + ($browserArgs -join ' ') + ' 2> "' + $browserLog + '"'
     Write-Host ('browser: ' + $candidate + '  (launch ' + $attemptNumber + ' of ' + $attempts.Count + ')')
-    $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/c', ('"' + $commandLine + '"') `
+    $comSpec = if ($env:ComSpec) { $env:ComSpec } elseif ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\cmd.exe' } else { 'cmd.exe' }
+    $process = Start-Process -FilePath $comSpec -ArgumentList '/c', ('"' + $commandLine + '"') `
         -WindowStyle Hidden -PassThru
     try {
         & node (Join-Path $root 'tools\e2e.mjs') --log $browserLog

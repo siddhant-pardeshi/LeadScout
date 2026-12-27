@@ -4,8 +4,8 @@
 // with each cell reading the way the file does. It shares its row order and
 // its cell values with the exporter, so the page cannot drift from the file.
 
-import { DEFAULT_SETTINGS, companyNotices, buildCSV, exportRowCount, splitProspectName, exportablePeople, CRM_EXPORT_HEADERS,
-  linkedinUrlForExport, websiteNameForExport, blankProfileReason, foundByLabel,
+import { DEFAULT_SETTINGS, companyNotices, buildCSV, exportRowCount, exportablePeople, CRM_EXPORT_HEADERS,
+  crmRowCells, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
 import { activeSearchProvider } from './lib/search.js';
@@ -122,9 +122,19 @@ function blankCell(reason) {
  * COMPANY_NAME holds the company's name and nothing else. The shortcut to its
  * LinkedIn page stays clickable but carries no text, so the cell reads exactly
  * like the value written to the CSV.
+ *
+ * @param name the cell's text, which is the CSV's own (crmRowCells)
  */
-function companyCell(comp) {
-  const td = tdText(comp.name || comp.input || '', 'co');
+function companyCell(comp, name) {
+  // A profile record's typed line is a pasted address; the row model never lets
+  // it into COMPANY_NAME, and so the cell shows the confirmed current employer
+  // or nothing.
+  const isProfile = comp.type === 'profile';
+  const td = tdText(name, 'co');
+  if (isProfile) {
+    if (!name) td.title = 'The profile named no company LeadScout could confirm, so this cell is blank.';
+    return td;
+  }
   if (comp.url && /^https?:\/\//i.test(comp.url)) {
     const link = document.createElement('a');
     link.className = 'co-link';
@@ -235,14 +245,20 @@ function render(force) {
   const rows = flattenRows();
   const peopleCount = rows.filter(r => r.kind === 'person').length;
   const verifiedCount = rows.filter(r => r.kind === 'person' && r.p.urlVerified).length;
-  const compCount = (job.results || []).length;
+  // A profile record is not a company; the summary says what the run holds.
+  const comps = (job.results || []);
+  const companies = comps.filter(c => c.type !== 'profile').length;
+  const profiles = comps.length - companies;
+  const counts = [];
+  if (companies) counts.push(companies + (companies === 1 ? ' company' : ' companies'));
+  if (profiles) counts.push(profiles + (profiles === 1 ? ' profile' : ' profiles'));
   let status = '';
   if (job.running) status = ' · running…';
   else if (job.paused) status = ' · paused';
   status += resolveSummary(job.results || []);
   $('resSummary').textContent =
     peopleCount + ' people · ' + verifiedCount + ' verified · ' +
-    compCount + ' companies' + status;
+    (counts.join(' · ') || '0 companies') + status;
   renderFindMissing();
   renderNotices();
   updateExportLabel();
@@ -261,38 +277,39 @@ function render(force) {
 
     const p = r.p;
     const c = r.comp;
-    const name = splitProspectName(p.name);
+    // The ten cells are the CSV's own (crmRowCells): what is on screen is what
+    // the file holds — a value, or an empty cell.
+    const cells = crmRowCells(p, c);
 
-    tr.appendChild(tdText(name.firstName, 'nm'));
-    tr.appendChild(tdText(name.lastName, 'nm'));
+    tr.appendChild(tdText(cells[0], 'nm'));
+    tr.appendChild(tdText(cells[1], 'nm'));
 
     const tdD = document.createElement('td');
     tdD.className = 'ds';
-    tdD.textContent = p.designation || '';
+    tdD.textContent = cells[2];
     tr.appendChild(tdD);
 
-    // What is on screen is what the CSV holds: a value, or an empty cell.
-    if (p.email) {
-      const tdE = tdText(p.email, 'est-mail');
+    if (cells[3]) {
+      const tdE = tdText(cells[3], 'est-mail');
       tdE.title = p.emailStatus || 'Email status unavailable';
       tr.appendChild(tdE);
     } else {
       tr.appendChild(blankCell('No email found for this person — left empty, never guessed'));
     }
 
-    const tdCo = companyCell(c);
+    const tdCo = companyCell(c, cells[4]);
     if (c.aiNote) tdCo.title = c.aiNote;
     const rTitle = resolveTitle(c);
     if (rTitle) tdCo.title = (tdCo.title ? tdCo.title + ' · ' : '') + rTitle;
     tr.appendChild(tdCo);
 
-    tr.appendChild(tdText(c.size || '', 'ds'));
-    tr.appendChild(tdText(c.country || '', 'ds'));
-    tr.appendChild(tdText(c.industry || '', 'ds'));
-    tr.appendChild(tdText(websiteNameForExport(c.website), 'ds'));
+    tr.appendChild(tdText(cells[5], 'ds'));
+    tr.appendChild(tdText(cells[6], 'ds'));
+    tr.appendChild(tdText(cells[7], 'ds'));
+    tr.appendChild(tdText(cells[8], 'ds'));
 
     // The cell shows the profile address itself, as the CSV writes it.
-    const profileUrl = linkedinUrlForExport(p.url);
+    const profileUrl = cells[9];
     const tdL = document.createElement('td');
     tdL.className = 'url';
     if (profileUrl) {
