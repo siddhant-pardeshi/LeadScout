@@ -16,3 +16,7 @@ tools/video/
 *.log
 *.tmp
 context/
+
+# Handoff briefs written for coding assistants stay local; they are not part of the extension.
+OPENCLAW_PROMPT*.txt
+ZAI_CONTINUATION_PROMPT.txt
