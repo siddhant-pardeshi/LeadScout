@@ -81,7 +81,7 @@
         </div>
         <div class="switches">
           <label class="switch"><input type="checkbox" id="optDeepScan" checked><span class="track"></span><span>Read LinkedIn pages for verified company facts</span></label>
-          <label class="switch"><input type="checkbox" id="optEmails" checked><span class="track"></span><span>Include estimated emails (pattern-based, flagged unverified)</span></label>
+          <label class="switch"><input type="checkbox" id="optEmails"><span class="track"></span><span>Also fill emails with estimates (a guess from the name and the company's domain — unverified, marked on screen, you are warned before export; off = only addresses a page published or Hunter.io lists for that person)</span></label>
           <label class="switch"><input type="checkbox" id="optResolve"><span class="track"></span><span>Fill missing LinkedIn URLs during research (paced search, adds ~2 s per person)</span></label>
           <label class="switch"><input type="checkbox" id="optFillMissing"><span class="track"></span><span>Fill empty cells with “Not Found” (off = blank)</span></label>
         </div>
@@ -310,7 +310,7 @@
             <option value="light">Light</option>
           </select>
         </label>
-        <p class="privacy">🔒 Keys are stored permanently in this browser profile and never uploaded by LeadScout. Works in Google Chrome and Microsoft Edge (Bing). Research runs on public search results and public pages you can already view. Emails are pattern estimates — verify before outreach.</p>
+        <p class="privacy">🔒 Keys are stored permanently in this browser profile and never uploaded by LeadScout. Works in Google Chrome and Microsoft Edge (Bing). Research runs on public search results and public pages you can already view. An email is written when a page published it or Hunter.io lists it under that person's name — hover the cell for which; estimates are off unless you turn them on, and you are warned before a file with them is exported.</p>
       </div>
       <div class="modal-foot">
         <button id="btnSaveSettings" class="btn primary">Save settings</button>

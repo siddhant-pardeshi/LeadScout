@@ -19,6 +19,8 @@ const CONTRACT = [
 
 /** A profile address the per-person lookup found for one of the seeded people. */
 const FOUND_BY_LOOKUP = 'https://www.linkedin.com/in/jose-garcia-2b7c9d1/';
+/** The status of a seeded address Hunter.io lists under the person's name. */
+const LISTED_BY_HUNTER = 'Hunter.io lists this address under this name, and verified it as deliverable';
 
 const acme = {
   id: 'c1', input: 'https://www.linkedin.com/company/acme/', type: 'url', slug: 'acme',
@@ -29,7 +31,7 @@ const acme = {
   people: [
     { name: 'Jane Doe', designation: 'Chief Technology Officer', url: 'https://www.linkedin.com/in/jane-doe/?trk=public',
       urlVerified: true, currentEmployer: 'current', sourceType: 'linkedin', cat: 'C-Suite',
-      pri: 1, score: 110, priority: 'P1', email: 'jane.doe@acme.io', emailStatus: 'pattern from Hunter.io (domain-verified)' },
+      pri: 1, score: 110, priority: 'P1', email: 'jane.doe@acme.io', emailStatus: LISTED_BY_HUNTER },
     // Found by the per-person profile lookup: a real address that was not a
     // search-result hit, so it is labelled "found by a profile search".
     { name: 'José García', designation: 'VP of Engineering, Acme', url: FOUND_BY_LOOKUP,
@@ -118,7 +120,7 @@ const keySettings = (serper) => ({
   provider: 'none', keys: { groq: '', gemini: '', openrouter: '', custom: '', hunter: '', serper, brave: '' },
   models: { groq: '', gemini: '', openrouter: '', custom: '' }, customBase: '', customModel: '',
   scanMode: 'standard', deepScan: true, resolveProfiles: false, maxResolvePerCompany: 6,
-  includeEmails: true, fillMissing: false, aiAssist: false, bingDelayMs: 2200,
+  estimateEmails: false, fillMissing: false, aiAssist: false, bingDelayMs: 2200,
   searchHost: 'www.bing.com', searchProvider: 'serper', theme: 'dark'
 });
 
@@ -172,7 +174,7 @@ const PROFILE_ROWS = {
 /** The on-screen rows against the CSV's, row for row by the address each keeps. */
 const profileRowsMatch = (rows, csvText) => {
   const file = parseCsv(csvText).slice(1);
-  return rows.length === Object.keys(PROFILE_ROWS).length && file.length === rows.length &&
+  return file.length === rows.length &&
     rows.every(r => same(r, PROFILE_ROWS[r[9]]) && same(file.find(f => f[9] === r[9]), r));
 };
 
@@ -222,7 +224,7 @@ const DEMO_JOB = {
       people: [
         demoPerson({ name: 'Asha Shah', designation: 'Chief Technology Officer',
           url: 'https://www.linkedin.com/in/asha-shah-9f3k/', urlVerified: true,
-          email: 'asha.shah@acme.example', emailStatus: 'pattern from Hunter.io (domain-verified)' }),
+          email: 'asha.shah@acme.example', emailStatus: LISTED_BY_HUNTER }),
         demoPerson({ name: 'Meera Iyer', designation: 'Chief Executive Officer', score: 110 })
       ] },
     { id: 'd2', input: 'meridian industries', type: 'name', slug: 'meridian-industries',
@@ -519,9 +521,13 @@ async function openPage(path, width, height, scale = 1) {
   return page;
 }
 
-/** Make downloads and clipboard writes observable instead of real. */
+/** Every email cell of the results table: its text, its class and the status its tooltip gives. */
+const EMAIL_CELLS = `(() => [...document.querySelectorAll('.res-table td.est-mail')]
+  .map(td => ({ text: td.textContent, cls: td.className, tip: td.title })))()`;
+
+/** Make downloads, clipboard writes and confirmation dialogs observable instead of real. */
 const HOOKS = `(() => {
-  window.__t = { downloads: [], boms: [], filenames: [], clipboard: [] };
+  window.__t = { downloads: [], boms: [], filenames: [], clipboard: [], confirms: [], confirmAnswer: true };
   URL.createObjectURL = (blob) => {
     blob.arrayBuffer().then(buf => {
       const b = new Uint8Array(buf);
@@ -535,6 +541,7 @@ const HOOKS = `(() => {
   if (navigator.clipboard) {
     navigator.clipboard.writeText = (t) => { window.__t.clipboard.push(t); return Promise.resolve(); };
   }
+  window.confirm = (message) => { window.__t.confirms.push(String(message)); return window.__t.confirmAnswer; };
   return true;
 })()`;
 
@@ -1007,10 +1014,60 @@ try {
   t = await popup.eval('window.__t');
   check('popup: the profile CSV holds exactly the rows on screen, ten cells each',
     t.downloads.length === 1 && profileRowsMatch(s.rows, t.downloads[0]), JSON.stringify(t.downloads));
+
+  // ---- a search narrows the export to the rows in view, and they stay profiles ----
+  await popup.eval(typeSearch('resSearch', 'desai'));
+  await sleep(300);
+  const narrowed = await popup.eval(tableState);
+  check('popup: with a search on, the profile rows in view still read like their CSV rows, and no pasted address is a company',
+    narrowed.rows.length === 1 && same(narrowed.rows[0], PROFILE_ROWS[PROFILE_URLS[0]]), JSON.stringify(narrowed.rows));
+  await popup.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await popup.eval('window.__t');
+  check('popup: a filtered export of a profile run writes the rows in view, COMPANY_NAME as on screen',
+    t.downloads.length === 2 && t.confirms.length === 0 && profileRowsMatch(narrowed.rows, t.downloads[1]), JSON.stringify(t.downloads));
+  await popup.eval(typeSearch('resSearch', ''));
+
+  // ---- an estimated address is warned about before it leaves the browser ----
+  const guessedJob = JSON.parse(JSON.stringify(PROFILE_JOB));
+  guessedJob.results[0].people[0].email = 'ronak.desai@parle.example';
+  guessedJob.results[0].people[0].emailStatus = 'estimated — unverified';
+  await popup.eval('chrome.storage.local.set(' + JSON.stringify({ job: guessedJob }) + ')');
+  await popup.reload();
+  await sleep(500);
+  await popup.eval(HOOKS);
+  await popup.eval('window.__t.confirmAnswer = false');
+  await popup.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await popup.eval('window.__t');
+  check('popup: a file holding an estimated address is not written until the user agrees, and the warning says how many',
+    t.downloads.length === 0 && t.confirms.length === 1 &&
+    /^1 of the 1 email address in this file is an unverified estimate, made from the name and the company's domain\. Nobody has confirmed it\. Export it anyway\?$/.test(t.confirms[0]),
+    JSON.stringify(t));
+  await popup.eval('window.__t.confirmAnswer = true');
+  await popup.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await popup.eval('window.__t');
+  check('popup: once agreed, the file is written with the estimate in it',
+    t.downloads.length === 1 && t.confirms.length === 2 &&
+    parseCsv(t.downloads[0]).slice(1).some(r => r[3] === 'ronak.desai@parle.example'),
+    JSON.stringify(t.downloads));
+  const marked = await popup.eval(EMAIL_CELLS);
+  check('popup: the estimated address alone is marked unverified on screen, with its status on hover',
+    marked.length === 1 && marked[0].text === 'ronak.desai@parle.example' &&
+    marked[0].cls === 'est-mail est-unverified' && marked[0].tip === 'estimated — unverified', JSON.stringify(marked));
+  const emailSwitch = await popup.eval(`(() => { const b = document.getElementById('optEmails');
+    return { checked: b.checked, label: b.parentElement.textContent.replace(/\\s+/g, ' ').trim() }; })()`);
+  check('popup: estimated emails are off unless the user turns them on, and the switch says what it does',
+    emailSwitch.checked === false && /estimates/.test(emailSwitch.label) && /unverified/.test(emailSwitch.label) &&
+    /a page published or Hunter\.io lists for that person/.test(emailSwitch.label) && /marked on screen/.test(emailSwitch.label), JSON.stringify(emailSwitch));
   // Put the company job back for the pages that follow.
   await popup.eval('chrome.storage.local.set(' + JSON.stringify({ job: SEED_JOB }) + ')');
   await popup.reload();
   await sleep(400);
+  const confirmed = await popup.eval(EMAIL_CELLS);
+  check('popup: a confirmed address is shown without the estimate mark',
+    confirmed.some(td => td.text === 'jane.doe@acme.io') && !confirmed.some(td => /est-unverified/.test(td.cls)), JSON.stringify(confirmed));
   check('popup: no uncaught page errors', popup.errors.length === 0, popup.errors.join('\n'));
   await popup.close();
 
@@ -1138,6 +1195,47 @@ try {
   t = await results.eval('window.__t');
   check('results: the profile CSV holds exactly the rows on screen, and no pasted address sits in COMPANY_NAME',
     t.downloads.length === 1 && profileRowsMatch(s.rows, t.downloads[0]), JSON.stringify(t.downloads));
+
+  // ---- a designation narrows the export to the rows in view, and they stay profiles ----
+  await results.eval(pickRole('resRole', 'c-level'));
+  await sleep(300);
+  const narrowedResults = await results.eval(tableState);
+  check('results: with a designation chosen, the profile row in view reads like its CSV row and names the employer, not the address',
+    narrowedResults.rows.length === 1 && same(narrowedResults.rows[0], PROFILE_ROWS[PROFILE_URLS[0]]), JSON.stringify(narrowedResults.rows));
+  await results.eval(click('btnDlCsv'));
+  await sleep(400);
+  t = await results.eval('window.__t');
+  check('results: a filtered export of a profile run writes the rows in view, COMPANY_NAME as on screen',
+    t.downloads.length === 2 && t.confirms.length === 0 && profileRowsMatch(narrowedResults.rows, t.downloads[1]), JSON.stringify(t.downloads));
+
+  // ---- an estimated address is warned about before it is copied ----
+  const guessedResults = JSON.parse(JSON.stringify(PROFILE_JOB));
+  guessedResults.results[0].people[0].email = 'ronak.desai@parle.example';
+  guessedResults.results[0].people[0].emailStatus = 'estimated — unverified';
+  await results.eval('chrome.storage.local.set(' + JSON.stringify({ job: guessedResults }) + ')');
+  await results.reload();
+  await sleep(500);
+  await results.eval(HOOKS);
+  await results.eval('window.__t.confirmAnswer = false');
+  await results.eval(click('btnCopyCsv'));
+  await sleep(300);
+  t = await results.eval('window.__t');
+  check('results: a copy holding an estimated address is not made until the user agrees, and the warning says how many',
+    t.clipboard.length === 0 && t.confirms.length === 1 &&
+    /^1 of the 1 email address in this file is an unverified estimate, made from the name and the company's domain\. Nobody has confirmed it\. Export it anyway\?$/.test(t.confirms[0]),
+    JSON.stringify(t));
+  await results.eval('window.__t.confirmAnswer = true');
+  await results.eval(click('btnCopyCsv'));
+  await sleep(300);
+  t = await results.eval('window.__t');
+  check('results: once agreed, the copy is made with the estimate in it',
+    t.clipboard.length === 1 && t.confirms.length === 2 &&
+    parseCsv(t.clipboard[0]).slice(1).some(r => r[3] === 'ronak.desai@parle.example'),
+    JSON.stringify(t.clipboard));
+  const markedResults = await results.eval(EMAIL_CELLS);
+  check('results: the estimated address alone is marked unverified on screen, with its status on hover',
+    markedResults.length === 1 && markedResults[0].text === 'ronak.desai@parle.example' &&
+    markedResults[0].cls === 'est-mail est-unverified' && markedResults[0].tip === 'estimated — unverified', JSON.stringify(markedResults));
 
   check('results: no uncaught page errors', results.errors.length === 0, results.errors.join('\n'));
   await results.close();

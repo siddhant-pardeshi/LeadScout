@@ -179,126 +179,197 @@ export function extractPageLeads(options = {}) {
       if (words.length > 8) return '';
       return words.every(w => /^[\p{L}\p{M}][\p{L}\p{M}'’.-]*$/u.test(w)) ? s : '';
     };
+    const meta = (sel) => {
+      const e = document.querySelector(sel);
+      return e ? String(e.content || e.getAttribute('content') || e.href || e.getAttribute('href') || '') : '';
+    };
+    // Whether the page declares another profile as its own (by its canonical
+    // address). Its title and its structured data are read only when it does not:
+    // a title for somebody else never names this one.
+    const elsewhere = [meta('meta[property="og:url"]'), meta('link[rel="canonical"]')].some(v => {
+      if (!v) return false;
+      try {
+        const u = new URL(v, location.href);
+        return /(^|\.)linkedin\.com$/i.test(u.hostname) && /^\/(?:in|pub)\//i.test(u.pathname) && !isThisProfile(u.href);
+      } catch (e) { return false; }
+    });
+    // "Name - Headline | LinkedIn": the profile's own title, as its Open Graph
+    // tag and its public page carry it. A signed-in tab's own title holds the
+    // name alone, so the name is taken from whichever source gives one and the
+    // headline from whichever carries it.
+    const titleParts = (raw) => {
+      const t = clean(raw).replace(/^\(\d+\)\s*/, '').replace(/\s*\|\s*linkedin\b.*$/i, '');
+      const m = t.match(/^(.*?)\s+-\s+(.+)$/);
+      return m ? { name: clean(m[1]), rest: clean(m[2]) } : { name: t, rest: '' };
+    };
+    const titled = (elsewhere ? [] : [meta('meta[property="og:title"]'), document.title || ''])
+      .filter(Boolean).map(titleParts);
+
+    // The person, from the rendered heading first: it is what the visitor sees.
+    // The page's title is read only while that heading has not been painted.
     const h1 = document.querySelector('main h1') || document.querySelector('h1');
     let name = asName(linesOf(h1)[0] || '');
     const fromHeader = !!name;
-    let titleHeadline = '';   // the words after the name in the page's title
-
-    if (!name) {
-      // The heading had not been painted. Only sources that identify this same
-      // profile are read: the profile's own title or Open Graph title, or a
-      // Person block that names this profile. The address's slug is never a
-      // source, and a page that declares another profile names nobody here.
-      const meta = (sel) => {
-        const e = document.querySelector(sel);
-        return e ? String(e.content || e.getAttribute('content') || e.href || e.getAttribute('href') || '') : '';
-      };
-      const elsewhere = [meta('meta[property="og:url"]'), meta('link[rel="canonical"]')].some(v => {
-        try {
-          const u = new URL(v, location.href);
-          return /(^|\.)linkedin\.com$/i.test(u.hostname) && /^\/(?:in|pub)\//i.test(u.pathname) && !isThisProfile(u.href);
-        } catch (e) { return false; }
-      });
-      if (!elsewhere) {
-        // "Name - Headline | LinkedIn", as the browser tab shows it.
-        const titleParts = (raw) => {
-          const t = clean(raw).replace(/^\(\d+\)\s*/, '').replace(/\s*\|\s*linkedin\b.*$/i, '');
-          const m = t.match(/^(.*?)\s+-\s+(.+)$/);
-          return m ? { name: clean(m[1]), rest: clean(m[2]) } : { name: t, rest: '' };
-        };
-        const og = document.querySelector('meta[property="og:title"]');
-        for (const raw of [document.title || '', og ? String(og.content || og.getAttribute('content') || '') : '']) {
-          const parts = titleParts(raw);
-          name = asName(parts.name);
-          if (name) { titleHeadline = parts.rest; break; }
-        }
-        if (!name) {
-          // A Person block that states which profile it describes.
-          const mine = typed('Person').find(n => [n.url, n['@id'], n.mainEntityOfPage]
-            .concat(Array.isArray(n.sameAs) ? n.sameAs : (n.sameAs ? [n.sameAs] : []))
-            .some(u => isThisProfile(typeof u === 'object' && u ? u['@id'] : u)));
-          if (mine) {
-            name = asName(mine.name);
-            if (name && typeof mine.jobTitle === 'string') titleHeadline = clean(mine.jobTitle);
-          }
+    let metaHeadline = fromHeader ? '' : (titled.map(p => p.rest).filter(Boolean)[0] || '');
+    if (!name && !elsewhere) {
+      name = titled.map(p => asName(p.name)).find(Boolean) || '';
+      if (!name) {
+        // A Person block that states which profile it describes.
+        const mine = typed('Person').find(n => [n.url, n['@id'], n.mainEntityOfPage]
+          .concat(Array.isArray(n.sameAs) ? n.sameAs : (n.sameAs ? [n.sameAs] : []))
+          .some(u => isThisProfile(typeof u === 'object' && u ? u['@id'] : u)));
+        if (mine) {
+          name = asName(mine.name);
+          if (typeof mine.jobTitle === 'string') metaHeadline = clean(mine.jobTitle);
         }
       }
     }
     // Nobody named means the page has nothing to offer yet: the caller waits,
     // or reports the page unreadable. A row without a person is never written.
-    if (!name) return { context: 'profile', pageUrl: location.href, title: clean(document.title), rows: [] };
+    if (!name) return { context: 'profile', pageUrl: location.href, title: clean(document.title), rows: [], header: false };
 
     const startsWithName = (t) => {
       const low = t.toLowerCase();
       return [name.toLowerCase() + ' ', name.toLowerCase() + '·', name.toLowerCase() + '|', name.toLowerCase() + '•']
         .some(start => low.startsWith(start));
     };
+    // A place, as a profile states where someone is: "Bengaluru, Karnataka,
+    // India", "Austin, Texas Metropolitan Area". Every part of it is a place
+    // name — a headline that names a country among others ("Sales Director,
+    // Singapore & India") is not.
+    const placeLike = (t) => {
+      if (!/,/.test(t) || /\s(?:at|@)\s|[|•·]/.test(t)) return false;
+      if (!t.split(',').every(p => /^[\p{L}\p{M} .'-]+$/u.test(p.trim()))) return false;
+      return !!countryIn(t) || /\b(?:area|region|valley|coast)\b/i.test(t);
+    };
+    // The card's own words around the headline: its buttons, its location and
+    // connection count, and the panel beside it that names the company and school.
+    const CARD_TEXT = /^(?:contact info|current company|education|school|full-?time|part-?time|followers?|connections?|message|connect|pending|follow(?:ing)?|more|report|block|save|remove|share|print|send|invite|recommend|endorse|add profile section|open to|featured|analytics|tools|resources|translate|see translation|\d+(?:st|nd|rd|th))\b/i;
     const headlineOk = (t) =>
-      !!t && t.length >= 3 && t.length <= 220 && t !== name && !startsWithName(t) &&
-      !/^(?:contact info|followers?|connections?|message|connect|pending|follow(?:ing)?|more|report|block|save|remove|share|print|send|invite|recommend|endorse|add profile section|open to|featured|analytics|tools|resources)$/i.test(t) &&
-      (ROLE_HINT.test(t) || /\s(?:at|@)\s/.test(t));
+      !!t && t.length >= 3 && t.length <= 220 && /\p{L}/u.test(t) && t !== name && !startsWithName(t) &&
+      !CARD_TEXT.test(t) && !placeLike(t) && !pronounRe.test(clean(t).trim()) &&
+      !/\b\d+\+?\s*(?:connections|followers)\b|\bContact info\b|\bMetropolitan Area\b/i.test(t);
+    // The profile's own card, at the top of the page. Nothing below it is read
+    // for the headline: the rail beside it holds other people and their roles.
+    const card = h1 ? (h1.closest('section') || h1.parentElement) : null;
+    const cardLines = card ? linesOf(card).slice(0, 12) : [];
     let headline = '';
-    if (fromHeader && h1) {
-      const scope = h1.closest('section') || h1.parentElement;
-      headline = (scope ? [...scope.querySelectorAll('div, p, span, h2, h3')] : []).map(textOf).find(headlineOk) || '';
+    if (card) {
+      // LinkedIn marks the headline with its own class, or sets it as the card's
+      // second-level heading; otherwise it is the card's first line that reads as one.
+      const marked = [...card.querySelectorAll('[class*="headline"]')].map(textOf);
+      const heading = [...card.querySelectorAll('h2')].map(textOf);
+      headline = marked.find(headlineOk) || heading.find(headlineOk) || cardLines.find(headlineOk) || '';
     }
-    // The words after the name in the tab's title are the person's headline too.
-    if (!headline && headlineOk(titleHeadline)) headline = titleHeadline;
-    if (!headline) {
-      // The profile's own card, at the top of the page: a role-like line there
-      // is the person's current headline. Nothing below that card is read.
-      const card = (h1 && h1.closest('section')) || document.querySelector('main section') || document.querySelector('main') || document.body;
-      headline = linesOf(card).slice(0, 12).find(headlineOk) || '';
+    // The headline the page's own title carries is the person's too.
+    if (!headline && headlineOk(metaHeadline)) headline = metaHeadline;
+    // Where the profile says the person is, from the card's place line ("City,
+    // State, Country · 500+ connections"). It is the person's own statement and
+    // is kept apart from the company's facts.
+    const PLACE_CODE = { in: 'India', us: 'United States', gb: 'United Kingdom', uk: 'United Kingdom', ae: 'United Arab Emirates', sg: 'Singapore', ca: 'Canada', au: 'Australia', de: 'Germany', fr: 'France', nl: 'Netherlands', ch: 'Switzerland', ie: 'Ireland', br: 'Brazil', mx: 'Mexico', jp: 'Japan', cn: 'China' };
+    let located = '';
+    for (const line of cardLines) {
+      const spot = line.split(/\s+[·•|]\s+/)[0].trim();
+      if (!/,/.test(spot) || /\s(?:at|@)\s/.test(spot)) continue;
+      const low = spot.split(',').pop().trim().toLowerCase();
+      if (COUNTRIES.some(c => c.toLowerCase() === low) || PLACE_CODE[low]) { located = spot; break; }
     }
 
-    // The topmost Experience entry only, and only while its dates have no end.
-    // LinkedIn marks each value with a hidden label ("Company name", "Employment
-    // duration") that the rendered text glues to it: the label goes, the value stays.
-    const LABEL = /^(?:company name|company short name|employment duration|dates|start date|end date|title|position|employment type|company location|description)\s*/i;
+    // ---- the current Experience entry ------------------------------------------
+    // LinkedIn marks each value with a hidden label ("Company nameAcme Corp") that
+    // the rendered text glues to it: the label tells a value from every other line.
+    const LABEL = /^(?:company name|company short name|employment duration|dates(?: employed)?|start date|end date|title|position|employment type|company location|location|description)\s*/i;
+    const TAIL_LABEL = /\s+(?:company name|employment duration|dates employed|title|location)$/i;
+    const labelled = (node) => linesOf(node).map(l => {
+      const m = clean(l).match(LABEL);
+      return { label: m ? m[0].trim().toLowerCase() : '', text: clean(l.replace(LABEL, '').replace(TAIL_LABEL, '')) };
+    }).filter(p => p.text);
     const EMPLOYMENT_KIND = /^(?:full-?time|part-?time|self-?employed|freelance|contract|internship|apprenticeship|seasonal)\b/i;
-    const entryLines = (node) => linesOf(node).map(l => clean(l.replace(LABEL, ''))).filter(Boolean);
-    const companyNameIn = (link) => {
-      const own = entryLines(link).filter(l => l.length > 1);
+    const DATED = /\b(?:19|20)\d{2}\b/;
+    const employerIn = (link) => {
+      if (!link) return '';
       const img = link.querySelector('img[alt]');
-      return own[0] || (img ? clean(img.getAttribute('alt')) : '') || clean(link.getAttribute('aria-label') || '');
+      return labelled(link).map(p => p.text).find(t => t.length > 1) ||
+        (img ? clean(img.getAttribute('alt')) : '') || clean(link.getAttribute('aria-label') || '');
     };
-    let company = companyIn(headline);
-    let designation = company ? clean(headline.replace(/\s+(?:at|@)\s+.*$/i, '')) : headline;
-    if (!company || !designation) {
-      const exp = [...document.querySelectorAll('section')].find(s => /^experience$/i.test(textOf(s.querySelector('h2, h3'))));
-      const entry = exp ? exp.querySelector('li') : null;
-      const lines = entry ? entryLines(entry) : [];
-      const dated = lines.filter(l => /\b(?:19|20)\d{2}\b/.test(l));
-      if (entry && (!dated.length || dated.some(l => /\bpresent\b/i.test(l)))) {
-        const link = [...entry.querySelectorAll('a[href*="/company/"]')].find(a => companyNameIn(a));
-        if (!company && link) company = companyNameIn(link);
-        // The public page names the employer without a link, on one line with
-        // its kind of employment: "Acme Corp · Full-time". What follows the dot
-        // is the kind of job, never part of the name.
-        if (!company) {
-          const parts = lines.map(l => l.split(/\s+[·•|]\s+/))
-            .find(p => p.length >= 2 && p[0].length > 1 && p[0] !== designation && EMPLOYMENT_KIND.test(p[1]));
-          if (parts) company = parts[0];
-        }
-        if (!designation) designation = lines.find(l => headlineOk(l) && l !== company && l.length <= 120) || '';
+    // The employer the headline names, and the headline's own words before it
+    // ("Head, Digital at Coca Cola"). A headline that marks its role as over
+    // ("Former CEO at Acme", "Ex-CTO, Globex") is history, not a current role:
+    // it names neither the role nor the employer, and Experience is asked instead.
+    const FORMER_ROLE = /\b(?:former|previously|retired|past)\b|\bex[-\s]?(?:ceo|cto|cio|coo|cfo|ciso|cpo|chief|founder|co-?founder|director|head|vp|vice president|president|partner|owner|manager|employee|intern)\b/i;
+    const former = FORMER_ROLE.test(headline);
+    let company = former ? '' : companyIn(headline);
+    const headlineRole = company ? clean(headline.replace(/\s+(?:at|@)\s+.*$/i, '')) : headline;
+    let companyUrl = '';
+    let role = '';   // the title of the current Experience entry, when the page gives one
+    const exp = [...document.querySelectorAll('section')].find(s => /^experience$/i.test(textOf(s.querySelector('h2, h3'))));
+    // The topmost entry only, and only while its dates have no end.
+    const entry = exp ? exp.querySelector('li') : null;
+    const parts = entry ? labelled(entry) : [];
+    const dates = parts.filter(p => /date|duration/.test(p.label) || DATED.test(p.text));
+    if (entry && (!parts.some(p => DATED.test(p.text)) || dates.some(p => /\bpresent\b/i.test(p.text)))) {
+      const links = [...entry.querySelectorAll('a[href*="/company/"]')];
+      const link = links.find(a => labelled(a).length) || links[0] || null;
+      const named = parts.find(p => p.label === 'company name');
+      // The public page names the employer without a link, on one line with its
+      // kind of employment: "Acme Corp · Full-time". What follows the dot is
+      // the kind of job, never part of the name.
+      const kind = parts.map(p => p.text.split(/\s+[·•|]\s+/))
+        .find(p => p.length >= 2 && p[0].length > 1 && EMPLOYMENT_KIND.test(p[1]));
+      if (!company) company = (named && named.text) || employerIn(link) || (kind ? kind[0] : '');
+      if (link) companyUrl = abs(String(link.getAttribute('href') || ''));
+      const titledRole = parts.find(p => p.label === 'title' || p.label === 'position');
+      // On the signed-in page an entry may group several roles under one employer,
+      // and the employer's own name is a heading there: a heading is the role only
+      // when it neither links a company page nor reads as the employer's name.
+      const bare = (t) => clean(t).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+      const employers = [company, named && named.text, employerIn(link), kind ? kind[0] : '']
+        .map(bare).filter(Boolean);
+      const headingText = [...entry.querySelectorAll('h3, h4')]
+        .map(h => ({ text: textOf(h), employer: !!h.querySelector('a[href*="/company/"]') || employers.includes(bare(textOf(h))) }))
+        .find(h => !h.employer && headlineOk(h.text));
+      role = (titledRole && titledRole.text) || (headingText ? headingText.text : '') ||
+        parts.map(p => p.text).find(t => t !== company && !DATED.test(t) && !EMPLOYMENT_KIND.test(t) && ROLE_HINT.test(t) && headlineOk(t)) || '';
+    }
+    // The card may link the current company itself.
+    const cardLink = card ? card.querySelector('a[href*="/company/"]') : null;
+    if (cardLink) {
+      companyUrl = companyUrl || abs(String(cardLink.getAttribute('href') || ''));
+      if (!company) {
+        const said = clean(cardLink.innerText || '').replace(/^current company:?\s*/i, '');
+        if (said && !startsWithName(said)) company = said;
       }
     }
+
+    // ---- the current role -------------------------------------------------------
+    // The headline is the role when it is one phrase ("Chief Information Officer",
+    // "Head, Digital at Coca Cola"). A list of keywords set off by bars is not a
+    // role: the title of the current Experience entry is taken then, and when
+    // the page gives neither the role is left blank rather than picked from a list.
+    const LISTED = /\||•|·|\b[A-Z]{2,6}\s+I\s+[A-Z]{2,6}\b/;
+    const oneRole = headline && !LISTED.test(headline) && !former ? headlineRole : '';
+    const designation = (oneRole.length <= 80 ? oneRole : '') || role || '';
     const topText = textOf((document.querySelector('main') || document.body)).slice(0, 1200);
     add({
       firstName: splitName(name).firstName,
       lastName: splitName(name).lastName,
       designation,
+      headline,            // the profile's headline in full, kept with the record
       email: emailIn(topText),
       company,
+      companyUrl,
       companySize: '',
-      country: countryIn(topText),
+      location: located,
       industry: '',
       website: '',
       linkedinUrl: profileUrl,
       status: 'direct',
       source: 'linkedin-profile'
     });
-    return { context: 'profile', pageUrl: location.href, title: clean(document.title), rows };
+    // `header` says whether the person was read from the rendered card: the
+    // caller waits for it, and keeps what the title gave only if it never paints.
+    // `experience` says whether an Experience entry is on the page yet.
+    return { context: 'profile', pageUrl: location.href, title: clean(document.title), rows, header: fromHeader, sections: !!exp, experience: !!entry };
   }
 
   // ---------------------------------------- B. LI search / people lists -----

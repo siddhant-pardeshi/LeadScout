@@ -4,8 +4,8 @@
 // with each cell reading the way the file does. It shares its row order and
 // its cell values with the exporter, so the page cannot drift from the file.
 
-import { DEFAULT_SETTINGS, companyNotices, buildCSV, exportRowCount, exportablePeople, CRM_EXPORT_HEADERS,
-  crmRowCells, blankProfileReason, foundByLabel,
+import { DEFAULT_SETTINGS, companyNotices, buildCSV, exportRowCount, exportablePeople, regroupForExport, CRM_EXPORT_HEADERS,
+  crmRowCells, unverifiedEmailNote, isEstimatedEmail, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { extensionContextOk, extensionsUrl } from './lib/platform.js';
 import { activeSearchProvider } from './lib/search.js';
@@ -287,10 +287,13 @@ function render(force) {
     const tdD = document.createElement('td');
     tdD.className = 'ds';
     tdD.textContent = cells[2];
+    // A blank role with a headline behind it is said, not left a mystery.
+    if (!cells[2] && p.headline) tdD.title = 'The profile states no single current role. Its headline: ' + p.headline;
     tr.appendChild(tdD);
 
     if (cells[3]) {
-      const tdE = tdText(cells[3], 'est-mail');
+      // An estimate is marked as one on screen; the cell itself holds the address.
+      const tdE = tdText(cells[3], isEstimatedEmail(p.emailStatus) ? 'est-mail est-unverified' : 'est-mail');
       tdE.title = p.emailStatus || 'Email status unavailable';
       tr.appendChild(tdE);
     } else {
@@ -298,6 +301,7 @@ function render(force) {
     }
 
     const tdCo = companyCell(c, cells[4]);
+    if (c.type === 'profile' && p.location) tdCo.title = 'Profile location: ' + p.location;
     if (c.aiNote) tdCo.title = c.aiNote;
     const rTitle = resolveTitle(c);
     if (rTitle) tdCo.title = (tdCo.title ? tdCo.title + ' · ' : '') + rTitle;
@@ -392,32 +396,14 @@ function exportTargets() {
 
 /**
  * When a filter chip, the designation list or the search box is active, an
- * export writes only the rows in view (grouped back by company). Otherwise it
+ * export writes only the rows in view (grouped back by record). Otherwise it
  * writes everything.
  */
 function filteredExportComps() {
   const comps = exportTargets();
   const filtering = (ui.filter !== 'all') || !!ui.search || !!ui.role;
   if (!filtering) return comps;
-  const rows = flattenRows().filter(r => r.comp.status === 'done' && rowMatches(r, ui.filter, ui.search, ui.role));
-  const map = new Map();
-  for (const r of rows) {
-    const existing = map.get(r.comp.id);
-    if (existing) {
-      if (r.kind === 'person') existing.people.push(r.p);
-      else existing.hasReview = true;
-      continue;
-    }
-    map.set(r.comp.id, {
-      id: r.comp.id, input: r.comp.input, url: r.comp.url, name: r.comp.name,
-      industry: r.comp.industry, size: r.comp.size, hq: r.comp.hq, country: r.comp.country,
-      website: r.comp.website,
-      outcome: r.comp.outcome, reviewReason: r.comp.reviewReason, reviewDetail: r.comp.reviewDetail,
-      discovery: r.comp.discovery,
-      people: r.kind === 'person' ? [r.p] : [], hasReview: r.kind !== 'person'
-    });
-  }
-  return [...map.values()].filter(c => c.people.length || c.hasReview);
+  return regroupForExport(flattenRows().filter(r => r.comp.status === 'done' && rowMatches(r, ui.filter, ui.search, ui.role)));
 }
 
 /**
@@ -432,6 +418,9 @@ function selectionForExport() {
     openTroubleshootPanel();
     return null;
   }
+  // A file that holds estimated addresses does not leave until the user says so.
+  const warning = unverifiedEmailNote(comps);
+  if (warning && !window.confirm(warning)) { toast('Export cancelled'); return null; }
   return comps;
 }
 
@@ -492,6 +481,7 @@ async function gatherFacts() {
       provider: provider,
       hasKey: hasKey,
       hunterKey: !!keys.hunter,
+      estimateEmails: saved.estimateEmails === true,
       searchProvider: saved.searchProvider || 'serper',
       searchKey: !!activeSearchProvider(saved)
     },

@@ -18,7 +18,7 @@ import {
   isLinkedInProfile, linkedinUrlForExport, exportablePeople,
   companyMatch, companyMatchPartial, emailFor, domainFromWebsite,
   extractSizeFromText, overlapTokens, kebabName, slugScore, looseResolveMatch,
-  roleCurrency, matchHunterEmail, cell, nameEvidence, officialLeadershipCandidate, resolveTargets,
+  roleCurrency, matchHunterEmail, isEstimatedEmail, cell, nameEvidence, officialLeadershipCandidate, resolveTargets,
   inferWebsiteFromSerp, officialPageCandidate, classifyOutcome, domainMatchesCompany, websiteCandidates,
   companyFactsFromPage, countryFromSerp
 } from './lib/parse.js';
@@ -534,7 +534,7 @@ function mergeAiPeople(base, aiPeople, serp, companyName) {
   return { people: base, dropped };
 }
 
-function finalizePeople(people, domain, includeEmails, hunterData) {
+function finalizePeople(people, domain, estimateEmails, hunterData) {
   for (const p of people) {
     const cls = classifyDesignation(p.designation || '');
     p.cat = cls.cat; p.pri = cls.pri;
@@ -544,11 +544,17 @@ function finalizePeople(people, domain, includeEmails, hunterData) {
     if (p.currentEmployer === 'review-past') p.score -= 14;
     else if (p.currentEmployer === 'snippet') p.score -= 5;
     p.priority = 'P' + (p.pri || 5);
-    if (includeEmails && domain) {
-      let em = null;
-      if (hunterData) {
-        em = matchHunterEmail(p.name, hunterData.emails, hunterData.patternTemplate, domain);
-      }
+    // An address a page published for this person is kept as it is. An address
+    // Hunter.io has seen for the person is added when there is one. A pattern
+    // estimate — from Hunter's domain pattern, or from the name and the domain —
+    // is written only when the user asked for estimates, and is never called verified.
+    if (p.email && !p.emailStatus) p.emailStatus = 'Published on the page';
+    if (!p.email && domain && hunterData) {
+      const em = matchHunterEmail(p.name, hunterData.emails, hunterData.patternTemplate, domain);
+      if (em && !isEstimatedEmail(em.status)) { p.email = em.email; p.emailStatus = em.status; }
+    }
+    if (!p.email && estimateEmails && domain) {
+      let em = hunterData ? matchHunterEmail(p.name, hunterData.emails, hunterData.patternTemplate, domain) : null;
       if (!em) em = emailFor(p.name, domain);
       if (em) { p.email = em.email; p.emailStatus = em.status; }
     }
@@ -566,6 +572,14 @@ const KNOWN_COUNTRIES = new Set(['india', 'usa', 'united states', 'united kingdo
   'indonesia', 'malaysia', 'philippines', 'thailand', 'vietnam', 'pakistan',
   'bangladesh', 'sri lanka']);
 
+// The same countries as LinkedIn's structured data writes them, in two letters.
+const COUNTRY_CODES = {
+  in: 'India', us: 'United States', gb: 'United Kingdom', ae: 'United Arab Emirates',
+  sg: 'Singapore', ca: 'Canada', au: 'Australia', de: 'Germany', fr: 'France',
+  nl: 'Netherlands', ch: 'Switzerland', ie: 'Ireland', br: 'Brazil', mx: 'Mexico',
+  jp: 'Japan', cn: 'China'
+};
+
 function countryFromHq(hq) {
   if (!hq) return '';
   const parts = String(hq).split(',').map(s => s.trim()).filter(Boolean);
@@ -574,7 +588,8 @@ function countryFromHq(hq) {
   // Only a recognised country may leave this function. A truncated address tail
   // ("… Kalpataru Inspire, Off") is not a country, and guessing one would break
   // the no-invented-facts rule.
-  return KNOWN_COUNTRIES.has(last.toLowerCase()) ? last : '';
+  const low = last.toLowerCase();
+  return KNOWN_COUNTRIES.has(low) ? last : (COUNTRY_CODES[low] || '');
 }
 
 // Precision/recall helpers for company resolution (slugScore, overlapTokens,
@@ -1146,14 +1161,14 @@ async function researchCompany(item, idx) {
       if (comp.factSource === 'none') comp.factSource = 'search';
     }
   }
-  // v1.3 emails: optional Hunter.io (free key) gives real addresses / verified
-  // domain patterns; without it, pattern estimates are used and flagged.
+  // Emails: an optional Hunter.io key gives addresses seen at the company's
+  // domain. A pattern estimate is written only when the user asked for it.
   let hunterData = null;
-  if (SETTINGS.includeEmails !== false && domain &&
-      SETTINGS.keys && SETTINGS.keys.hunter) {
-    hunterData = await hunterLookup(domain, SETTINGS.keys.hunter);
-  }
-  comp.people = finalizePeople(comp.people, domain, SETTINGS.includeEmails !== false, hunterData);
+  // An optional lookup that fails costs its own field and nothing else.
+  try {
+    if (domain && SETTINGS.keys && SETTINGS.keys.hunter) hunterData = await hunterLookup(domain, SETTINGS.keys.hunter);
+  } catch (e) { hunterData = null; }
+  comp.people = finalizePeople(comp.people, domain, SETTINGS.estimateEmails === true, hunterData);
   comp.discovery.resolve = await resolveCompanyProfiles(comp);
   comp.aiNote = aiNote;
   buildReviewOutcome(comp);
@@ -1176,14 +1191,19 @@ async function researchCompany(item, idx) {
 /** Profiles in a row that may hit a LinkedIn wall before the rest wait for one. */
 const PROFILE_WALL_LIMIT = 2;
 
-// A profile page can load as a shell and paint the person afterwards; reading
-// once after a fixed beat made a readable page look like it "named nobody".
-// The reader waits, within a hard bound, until this profile's person is on the
-// page — and reports the sign-in wall, the security check, the missing page or
-// another page it landed on as soon as it sees one.
+// A profile page paints in stages: its title exists before anything is rendered,
+// the profile's card follows, and the sections under it (Experience, which names
+// the employer when the headline does not) a moment later. Reading once after a
+// fixed beat caught whichever stage was up. The reader now waits, within a hard
+// bound, for the profile's own card to name the person, keeps reading a few
+// rounds more while the employer is still missing and Experience has not yet
+// shown its entries, and settles for what the title gave only if the card never
+// paints. A sign-in wall, a security check, a missing page or another page it
+// landed on is reported as soon as it is seen.
 const PROFILE_READ_ROUNDS = 16;    // about 12 s in all, with the 800 ms beat
 const PROFILE_READ_POLL_MS = 800;
 const PROFILE_MISMATCH_ROUNDS = 4; // about 2.5 s elsewhere before it is final
+const PROFILE_SETTLE_ROUNDS = 6;   // about 4.8 s more after the card paints
 
 async function readProfilePage(url) {
   const tabId = await ensureTab('li', url);
@@ -1194,8 +1214,14 @@ async function readProfilePage(url) {
       return frames && frames[0] && frames[0].result;
     } catch (e) { return null; }
   };
-  let away = 0;   // consecutive reads from a page that is not this profile's
+  const run = S.runId;
+  const filled = (read) => ['designation', 'company'].filter(k => read.row[k]).length;
+  let away = 0;     // consecutive reads from a page that is not this profile's
+  let best = null;  // the fullest read of this profile so far
+  let painted = 0;  // rounds in which the profile's own card named the person
   for (let round = 0; round < PROFILE_READ_ROUNDS; round++) {
+    // Stopped, or started again from elsewhere: this read is given up at once.
+    if (!S.job.running || S.runId !== run) return { state: 'stopped' };
     if (round) await sleep(PROFILE_READ_POLL_MS);
     const state = await probe(readProfilePageState);
     if (!state) return { state: 'unreadable' };
@@ -1212,9 +1238,28 @@ async function readProfilePage(url) {
     const page = await probe(extractPageLeads);
     const row = page && Array.isArray(page.rows) &&
       page.rows.find(r => (r && (r.firstName || r.lastName)) ? r : null);
-    if (row) return { state: 'ok', row };
+    if (!row) continue;
+    // The card's own account outranks what the title gave, and a fuller read a thinner one.
+    const read = { state: 'ok', row, header: page.header !== false, experience: !!page.experience };
+    if (!best || (read.header && !best.header) ||
+        (read.header === best.header && (read.experience && !best.experience || filled(read) > filled(best)))) best = read;
+    if (!read.header) continue;   // only the title so far: the card may still paint
+    painted += 1;
+    // Everything the page has to give, or Experience on the page and read once
+    // more: what is still missing then is not on the profile. Otherwise, a few
+    // rounds more, in case Experience is slower to paint than the card.
+    if (filled(read) === 2 || (read.experience && painted >= 2) || painted >= PROFILE_SETTLE_ROUNDS) return best;
   }
-  return { state: 'unreadable' };
+  return best || { state: 'unreadable' };
+}
+
+/** A value cut to its limit at a word boundary, never in the middle of a word. */
+function clipWords(text, max) {
+  const s = String(text || '');
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max);
+  const space = cut.lastIndexOf(' ');
+  return (space > max * 0.6 ? cut.slice(0, space) : cut).trim();
 }
 
 function profileWallMessage(state) {
@@ -1248,11 +1293,13 @@ async function researchProfile(item) {
   comp.discovery = makeDiscovery();
   comp.companyAmbiguous = null;
   comp.linkedinState = 'none';
+  comp.companyError = '';
   const person = {
     name: '', designation: '', url: item.url, handle: linkedinHandle(item.url),
     urlVerified: false, linkedinSource: 'supplied',
     currentEmployer: 'profile', source: 'linkedin-profile', sourceType: 'profile',
-    confidence: 0, cat: 'Other', pri: 5, score: 0, profileState: ''
+    confidence: 0, cat: 'Other', pri: 5, score: 0, profileState: '',
+    email: '', emailStatus: '', headline: '', location: ''
   };
   comp.people = [person];
   await persist();
@@ -1275,19 +1322,32 @@ async function researchProfile(item) {
   };
 
   // ---- 1. the profile page --------------------------------------------------
+  let profileCompanyPage = '';   // the employer's LinkedIn page, as the profile itself links it
   if (S.profileStop) {
     person.profileState = 'blocked';
   } else {
     const read = await readProfilePage(item.url);
-    if (read.state === 'ok') {
+    if (read.state === 'stopped') {
+      person.profileState = 'stopped';
+    } else if (read.state === 'ok') {
       S.profileWalls = 0;
-      const name = cell([read.row.firstName, read.row.lastName].filter(Boolean).join(' ')).slice(0, 120);
+      const name = clipWords(cell([read.row.firstName, read.row.lastName].filter(Boolean).join(' ')), 120);
       if (name) {
         person.name = name;
-        person.designation = cell(read.row.designation).slice(0, 120);
+        person.designation = clipWords(cell(read.row.designation), 220);
+        // The profile's own headline in full, and where it says the person is:
+        // kept with the record, written to no cell.
+        person.headline = clipWords(cell(read.row.headline), 220);
+        person.location = clipWords(cell(read.row.location), 120);
         person.confidence = 0.8;
+        // An address the profile itself publishes for this person.
+        if (cell(read.row.email)) {
+          person.email = cell(read.row.email).toLowerCase();
+          person.emailStatus = 'Published on the LinkedIn profile';
+        }
         // The company the profile itself names for the current role.
-        comp.name = cell(read.row.company).slice(0, 120);
+        comp.name = clipWords(cell(read.row.company), 120);
+        profileCompanyPage = cell(read.row.companyUrl);
         person.profileState = 'read';
       } else {
         person.profileState = 'unreadable';
@@ -1313,51 +1373,80 @@ async function researchProfile(item) {
 
   // ---- 2. the current company's facts, with evidence only --------------------
   let serp = [];
-  if (person.profileState === 'read' && comp.name) {
-    let slug = item.companyUrl ? slugFromUrl(item.companyUrl) : null;
-    if (!slug) {
-      // One bounded search. The page is read only when exactly one strong
-      // candidate fits the company name; several plausible pages leave the
-      // facts blank and the result asks for the company page.
-      serp = await search('"' + stripQuotes(comp.name) + '" site:linkedin.com/company');
-      const strong = [];
-      for (const r of serp) {
-        const s = slugFromUrl(r.url);
-        if (!s || s.toLowerCase() === 'company' || s.toLowerCase().startsWith('page')) continue;
-        if (looseResolveMatch(r.title || '', r.snippet || '', s, comp.name) === 2 &&
-            !strong.some(c => c.toLowerCase() === s.toLowerCase())) strong.push(s);
-      }
-      if (strong.length === 1) slug = strong[0];
-      else if (strong.length >= 2) comp.companyAmbiguous = strong.slice(0, 3);
-      if (!comp.website) {
-        const web = inferWebsiteFromSerp(serp, comp.name);
-        if (web) { comp.website = web.url; comp.websiteSource = 'search'; }
-      }
-    }
-    if (slug) {
-      const liData = await readLinkedInCompany(slug);
-      if (liData && !liData.authwall && liData.found) {
-        const finalSlug = liData.url ? slugFromUrl(liData.url) : null;
-        const samePage = !finalSlug || finalSlug.toLowerCase() === String(slug).toLowerCase();
-        const sameName = !!(liData.name && liData.name.length > 1 && overlapTokens(liData.name, comp.name) > 0);
-        // A company page the user put on the line is their own identification of
-        // the company; one found by search must also carry the company's name.
-        if (samePage && (item.companyUrl || sameName)) {
-          comp.linkedinState = 'ok';
-          if (liData.name && liData.name.length > 1) comp.name = liData.name;
-          if (liData.industry) comp.industry = liData.industry;
-          if (liData.size) comp.size = liData.size;
-          if (liData.hq) comp.hq = liData.hq;
-          if (liData.website) { comp.website = liData.website; comp.websiteSource = 'linkedin'; }
-          comp.factSource = 'linkedin';
-        } else {
-          comp.linkedinState = 'mismatch';
-        }
-      } else if (liData && liData.authwall) {
-        comp.linkedinState = 'authwall';
+  // The page's facts are used only when the page reached is the one asked for,
+  // and the user named it, the profile itself linked it, or it carries the
+  // company's name.
+  const readCompanyPage = async (slug, named) => {
+    const liData = await readLinkedInCompany(slug);
+    if (liData && !liData.authwall && liData.found) {
+      const finalSlug = liData.url ? slugFromUrl(liData.url) : null;
+      const samePage = !finalSlug || finalSlug.toLowerCase() === String(slug).toLowerCase();
+      const sameName = !!(liData.name && liData.name.length > 1 && overlapTokens(liData.name, comp.name) > 0);
+      if (samePage && (named || sameName)) {
+        comp.linkedinState = 'ok';
+        if (liData.name && liData.name.length > 1) comp.name = liData.name;
+        if (liData.industry) comp.industry = liData.industry;
+        if (liData.size) comp.size = liData.size;
+        if (liData.hq) comp.hq = liData.hq;
+        if (liData.website) { comp.website = liData.website; comp.websiteSource = 'linkedin'; }
+        comp.factSource = 'linkedin';
       } else {
-        comp.linkedinState = 'not-found';
+        comp.linkedinState = 'mismatch';
       }
+    } else if (liData && liData.authwall) {
+      comp.linkedinState = 'authwall';
+    } else {
+      comp.linkedinState = 'not-found';
+    }
+  };
+  // One bounded search. The page is read only when exactly one strong
+  // candidate fits the company name; several plausible pages leave the
+  // facts blank and the result asks for the company page.
+  const findCompanyPage = async () => {
+    serp = await search('"' + stripQuotes(comp.name) + '" site:linkedin.com/company');
+    const strong = [];
+    for (const r of serp) {
+      const s = slugFromUrl(r.url);
+      if (!s || s.toLowerCase() === 'company' || s.toLowerCase().startsWith('page')) continue;
+      if (looseResolveMatch(r.title || '', r.snippet || '', s, comp.name) === 2 &&
+          !strong.some(c => c.toLowerCase() === s.toLowerCase())) strong.push(s);
+    }
+    if (strong.length >= 2) comp.companyAmbiguous = strong.slice(0, 3);
+    if (!comp.website) {
+      const web = inferWebsiteFromSerp(serp, comp.name);
+      if (web) { comp.website = web.url; comp.websiteSource = 'search'; }
+    }
+    return strong.length === 1 ? strong[0] : null;
+  };
+  if (person.profileState === 'read' && comp.name) {
+    try {
+      const given = item.companyUrl ? slugFromUrl(item.companyUrl) : null;
+      // The profile's own link to its current employer says which page that is.
+      // Its facts are used only when the page's own name fits the company the
+      // profile named, as a page found by search must: a link to some other
+      // company — a headline and a Experience entry that disagree — is not evidence.
+      const linked = !given && profileCompanyPage ? slugFromUrl(profileCompanyPage) : null;
+      if (given) {
+        await readCompanyPage(given, true);
+      } else if (linked) {
+        await readCompanyPage(linked, false);
+        // That page would not open, or is not the company as the page names it: look for it once.
+        if (comp.linkedinState !== 'ok') {
+          const found = await findCompanyPage();
+          if (found) await readCompanyPage(found, false);
+        }
+      } else {
+        const found = await findCompanyPage();
+        if (found) await readCompanyPage(found, false);
+      }
+    } catch (e) {
+      // A check or a consent page on Bing pauses the whole queue, as it does for
+      // companies. Anything else is this company's own failure: the profile
+      // keeps everything it gave, and the company's cells stay blank and say why.
+      if (e && (e.code === 'bing-captcha' || e.code === 'bing-consent')) throw e;
+      comp.linkedinState = 'error';
+      comp.companyError = String((e && e.message) || e).slice(0, 160);
+      comp.error = '';   // the record itself is not in error
     }
   }
 
@@ -1368,6 +1457,8 @@ async function researchProfile(item) {
       if (s) { comp.size = s; if (comp.factSource === 'none') comp.factSource = 'search'; break; }
     }
   }
+  // The country is the company's own, from its headquarters; where the profile
+  // says the person is stays on the record and out of this cell.
   if (!comp.country && comp.hq) comp.country = countryFromHq(comp.hq);
   if (!comp.country && serp.length) {
     const fromSerp = countryFromSerp(serp, comp.name);
@@ -1375,14 +1466,19 @@ async function researchProfile(item) {
   }
   const domain = domainFromWebsite(comp.website);
   let hunterData = null;
-  if (SETTINGS.includeEmails !== false && domain && SETTINGS.keys && SETTINGS.keys.hunter) {
-    hunterData = await hunterLookup(domain, SETTINGS.keys.hunter);
-  }
-  comp.people = finalizePeople(comp.people, domain, SETTINGS.includeEmails !== false, hunterData);
+  // An optional lookup that fails costs its own field and nothing else.
+  try {
+    if (domain && SETTINGS.keys && SETTINGS.keys.hunter) hunterData = await hunterLookup(domain, SETTINGS.keys.hunter);
+  } catch (e) { hunterData = null; }
+  comp.people = finalizePeople(comp.people, domain, SETTINGS.estimateEmails === true, hunterData);
   const state = person.profileState;
   comp.outcome = state === 'read' ? (comp.name ? 'profile_read' : 'profile_no_company') : 'profile_' + state;
-  const text = PROFILE_OUTCOME_TEXT[comp.outcome] || 'The profile could not be read';
-  comp.reviewReason = text;
+  comp.reviewReason = PROFILE_OUTCOME_TEXT[comp.outcome] || 'The profile could not be read';
+  // A profile that named an employer whose page could not be confirmed says
+  // which of these kept the company's cells blank.
+  if (comp.outcome === 'profile_read' && comp.linkedinState !== 'ok') {
+    comp.reviewReason = 'Profile read; ' + (COMPANY_PAGE_TEXT[comp.linkedinState] || COMPANY_PAGE_TEXT.none);
+  }
   comp.reviewDetail = comp.outcome === 'profile_read' || comp.outcome === 'profile_no_company'
     ? '' : 'The row keeps the LinkedIn address you supplied; every other cell is left blank rather than guessed.';
   comp.status = 'done';
@@ -1393,6 +1489,15 @@ async function researchProfile(item) {
   await persist();
 }
 
+// Why the company's cells of a profile are blank although the profile named an employer.
+const COMPANY_PAGE_TEXT = {
+  none: 'no single LinkedIn page fits the company it names, so size, country and industry are blank',
+  authwall: 'LinkedIn asked you to sign in before showing the company page, so size, country and industry are blank',
+  'not-found': 'the company page was not found, so size, country and industry are blank',
+  mismatch: 'LinkedIn opened a different page for that company, so its facts were not used',
+  error: 'the company page could not be read, so size, country and industry are blank'
+};
+
 const PROFILE_OUTCOME_TEXT = {
   profile_read: 'Profile read; company facts from its LinkedIn page',
   profile_no_company: 'Profile read; no company page could be confirmed for its company, so those cells are blank',
@@ -1401,6 +1506,7 @@ const PROFILE_OUTCOME_TEXT = {
   'profile_not-found': 'LinkedIn has no profile at this address',
   profile_mismatch: 'LinkedIn opened a different page at this address',
   profile_unreadable: 'The profile page opened but showed no profile details. Open the address yourself: if LinkedIn asks you to sign in, do that, then Refresh all',
+  profile_stopped: 'Research was stopped before this profile was read. Refresh all reads it again',
   profile_blocked: 'LinkedIn had already asked for a sign-in or a check, so this profile was not opened'
 };
 

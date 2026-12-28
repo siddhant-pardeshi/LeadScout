@@ -773,6 +773,8 @@ textarea:focus, select:focus, .text-input:focus {
 .res-table td.url { word-break: break-all; }
 /* An empty cell is empty in the CSV too; the tooltip (cursor: help) says why. */
 .res-table td.blank { cursor: help; }
+/* An estimated address is marked as unverified on screen; its tooltip gives the status. The CSV cell holds the address alone. */
+.res-table td.est-unverified { cursor: help; text-decoration: underline dotted; text-decoration-color: var(--warn); text-underline-offset: 3px; }
 .pill { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14); }
 
 .modal-overlay { background: rgba(3, 5, 15, 0.78); backdrop-filter: blur(12px); animation: overlayIn 0.25s ease both; }

@@ -1,7 +1,7 @@
 // LeadScout — popup controller (part 1: helpers, state, progress)
 
 import { DEFAULT_SETTINGS, parseCompanyInput, describeInputIssues, companyNotices, inputSummary, batchLabel, buildCSV, exportRowCount, fmtEta, exportablePeople, CRM_EXPORT_HEADERS,
-  crmRowCells, blankProfileReason, foundByLabel,
+  crmRowCells, regroupForExport, unverifiedEmailNote, isEstimatedEmail, blankProfileReason, foundByLabel,
   findMissingView, findMissingNote, findMissingOutcome, lookupSummaryText, lookupTitleText } from './lib/parse.js';
 import { KEY_PROVIDERS, KEY_LABELS, normalizeKeyMeta, keyStatus, fmtDate, localDateStr, isDateStr } from './lib/keys.js';
 import { activeSearchProvider, SEARCH_PROVIDERS } from './lib/search.js';
@@ -485,11 +485,14 @@ function renderResults(force) {
     const tdD = document.createElement('td');
     tdD.className = 'ds';
     tdD.textContent = cells[2];
+    // A blank role with a headline behind it is said, not left a mystery.
+    if (!cells[2] && p.headline) tdD.title = 'The profile states no single current role. Its headline: ' + p.headline;
     tr.appendChild(tdD);
 
     const tdE = document.createElement('td');
     if (cells[3]) {
-      tdE.className = 'est-mail';
+      // An estimate is marked as one on screen; the cell itself holds the address.
+      tdE.className = isEstimatedEmail(p.emailStatus) ? 'est-mail est-unverified' : 'est-mail';
       tdE.textContent = cells[3];
       tdE.title = p.emailStatus || 'Email status unavailable';
     } else {
@@ -499,6 +502,7 @@ function renderResults(force) {
     tr.appendChild(tdE);
 
     const tdCo = companyCell(c, cells[4]);
+    if (c.type === 'profile' && p.location) tdCo.title = 'Profile location: ' + p.location;
     if (c.aiNote) tdCo.title = c.aiNote;
     const rTitle = resolveTitle(c);
     if (rTitle) tdCo.title = (tdCo.title ? tdCo.title + ' · ' : '') + rTitle;
@@ -590,7 +594,7 @@ async function doStart() {
   settings.scanMode = $('optMode').value;
   settings.provider = prov;
   settings.deepScan = $('optDeepScan').checked;
-  settings.includeEmails = $('optEmails').checked;
+  settings.estimateEmails = $('optEmails').checked;
   settings.resolveProfiles = $('optResolve').checked;
   settings.fillMissing = $('optFillMissing').checked;
   await sendMsgRetry({ type: 'setSettings', settings: settings });
@@ -713,37 +717,7 @@ function filteredExportComps() {
   const comps = exportTargets();
   const filtering = (ui.filter !== 'all') || !!ui.search || !!ui.role;
   if (!filtering) return comps;
-  const rows = flattenRows().filter(r => rowMatches(r, ui.filter, ui.search, ui.role));
-  const map = new Map();
-  for (const r of rows) {
-    const c = map.get(r.comp.id);
-    if (c) {
-      if (r.kind === 'person') c.people.push(r.p);
-      else c.hasReview = true;
-    } else {
-      map.set(r.comp.id, {
-        id: r.comp.id,
-        input: r.comp.input,
-        url: r.comp.url,
-        name: r.comp.name,
-        industry: r.comp.industry,
-        size: r.comp.size,
-        hq: r.comp.hq,
-        country: r.comp.country,
-        website: r.comp.website,
-        outcome: r.comp.outcome,
-        reviewReason: r.comp.reviewReason,
-        reviewDetail: r.comp.reviewDetail,
-        people: r.kind === 'person' ? [r.p] : [],
-        hasReview: r.kind !== 'person'
-      });
-    }
-  }
-  const out = [];
-  for (const c of map.values()) {
-    if (c.people.length || c.hasReview) out.push(c);
-  }
-  return out;
+  return regroupForExport(flattenRows().filter(r => rowMatches(r, ui.filter, ui.search, ui.role)));
 }
 
 /**
@@ -758,6 +732,9 @@ function selectionForExport() {
     openTroubleshootPanel();
     return null;
   }
+  // A file that holds estimated addresses does not leave until the user says so.
+  const warning = unverifiedEmailNote(comps);
+  if (warning && !window.confirm(warning)) { toast('Export cancelled'); return null; }
   return comps;
 }
 
@@ -815,6 +792,7 @@ async function gatherFacts() {
       provider: provider,
       hasKey: hasKey,
       hunterKey: !!keys.hunter,
+      estimateEmails: settings.estimateEmails === true,
       searchProvider: settings.searchProvider || 'serper',
       searchKey: !!activeSearchProvider(settings)
     },
@@ -1312,7 +1290,7 @@ async function init() {
   $('optMode').value = settings.scanMode || 'standard';
   $('optProvider').value = settings.provider || 'none';
   $('optDeepScan').checked = settings.deepScan !== false;
-  $('optEmails').checked = settings.includeEmails !== false;
+  $('optEmails').checked = settings.estimateEmails === true;
   $('optResolve').checked = settings.resolveProfiles === true;
   $('optFillMissing').checked = settings.fillMissing === true;
   updateInputCount();
