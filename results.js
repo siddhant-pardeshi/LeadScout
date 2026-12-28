@@ -287,8 +287,10 @@ function render(force) {
     const tdD = document.createElement('td');
     tdD.className = 'ds';
     tdD.textContent = cells[2];
-    // A blank role with a headline behind it is said, not left a mystery.
+    // A blank role with a headline behind it is said, not left a mystery; a
+    // role picked out of a longer published headline can be read against it.
     if (!cells[2] && p.headline) tdD.title = 'The profile states no single current role. Its headline: ' + p.headline;
+    else if (cells[2] && c.type === 'profile' && p.headline && p.headline !== cells[2]) tdD.title = 'The profile\'s headline in full: ' + p.headline;
     tr.appendChild(tdD);
 
     if (cells[3]) {

@@ -155,7 +155,8 @@ const PROFILE_JOB = {
     profileRecord('p1', PROFILE_URLS[0], {
       name: 'Parle Products', industry: 'Food & Beverages', size: '10,001+ employees', country: 'India',
       website: 'https://www.parle.example', websiteSource: 'linkedin', factSource: 'linkedin', linkedinState: 'ok',
-      people: [profilePerson(PROFILE_URLS[0], { name: 'Ronak Desai', designation: 'Chief Executive Officer', confidence: 0.8 })]
+      people: [profilePerson(PROFILE_URLS[0], { name: 'Ronak Desai', designation: 'Chief Executive Officer', confidence: 0.8,
+        headline: 'Chief Executive Officer | Board Member | Investor' })]
     }),
     profileRecord('p2', PROFILE_URLS[1], {
       people: [profilePerson(PROFILE_URLS[1], { name: 'Navnit Pandita', designation: 'Consultant', confidence: 0.8 })]
@@ -1007,6 +1008,13 @@ try {
     profileChrome.notices.some(n => n.startsWith('The profile page opened but showed no profile details (' + PROFILE_URLS[2] + ')') &&
       /if LinkedIn asks you to sign in, do that, then Refresh all\./.test(n)),
     JSON.stringify(profileChrome.notices));
+  const headlineTip = await popup.eval(`(() => {
+    const row = [...document.querySelectorAll('.res-table tbody tr')].find(tr => tr.children[0].textContent.trim() === 'Ronak');
+    const td = row && row.querySelector('td.ds');
+    return td ? td.title : '';
+  })()`);
+  check('popup: a role picked out of a longer headline shows the full headline on hover',
+    headlineTip === "The profile's headline in full: Chief Executive Officer | Board Member | Investor", JSON.stringify(headlineTip));
   await popup.shot(join(qaDir, 'e2e-popup-profiles.png'));
   await popup.eval(HOOKS);
   await popup.eval(click('btnDlCsv'));
@@ -1188,6 +1196,13 @@ try {
     resultsNotices.some(n => n.startsWith('The profile page opened but showed no profile details (' + PROFILE_URLS[2] + ')') &&
       /if LinkedIn asks you to sign in, do that, then Refresh all\./.test(n)),
     JSON.stringify(resultsNotices));
+  const resultsHeadlineTip = await results.eval(`(() => {
+    const row = [...document.querySelectorAll('.res-table tbody tr')].find(tr => tr.children[0].textContent.trim() === 'Ronak');
+    const td = row && row.querySelector('td.ds');
+    return td ? td.title : '';
+  })()`);
+  check('results: a role picked out of a longer headline shows the full headline on hover',
+    resultsHeadlineTip === "The profile's headline in full: Chief Executive Officer | Board Member | Investor", JSON.stringify(resultsHeadlineTip));
   await results.shot(join(qaDir, 'e2e-results-profiles.png'));
   await results.eval(HOOKS);
   await results.eval(click('btnDlCsv'));

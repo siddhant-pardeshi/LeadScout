@@ -3744,11 +3744,12 @@ el.partOk = (n, part) => {
     if (p[0] === '.') { if (!String(n.attrs.class || '').split(/\s+/).includes(p.slice(1))) return false; }
     else if (p[0] === '#') { if (n.attrs.id !== p.slice(1)) return false; }
     else {
-      const a = p.slice(1, -1).match(/^([\w-]+)(?:(\*=|=)"?([^"\]]*)"?)?$/);
+      const a = p.slice(1, -1).match(/^([\w-]+)(?:(\^=|\*=|=)"?([^"\]]*)"?)?$/);
       if (!a) throw new Error('fixture attribute selector not supported: ' + p);
       const has = Object.prototype.hasOwnProperty.call(n.attrs, a[1]);
       const value = has ? String(n.attrs[a[1]]) : null;
-      if (!a[2] ? !has : value === null || (a[2] === '*=' ? !value.includes(a[3]) : value !== a[3])) return false;
+      if (!a[2] ? !has : value === null ||
+        (a[2] === '*=' ? !value.includes(a[3]) : a[2] === '^=' ? !value.startsWith(a[3]) : value !== a[3])) return false;
     }
   }
   return true;
@@ -4250,7 +4251,7 @@ await TA('worker: the ten addresses come back as ten rows, each keeping its addr
   });
 });
 
-T('profile page: the role is the headline when it is one phrase, else the current Experience title, else blank — a keyword list is never the role', () => {
+T('profile page: the role is the headline when it is one phrase, else the current Experience title, else the first role the list states — never the whole list', () => {
   const slug = 'ronakdesai';
   const LIST = 'AVP - IT | Chief Information Officer (CIO) | Digital Transformation Leader | SAP S/4HANA | Cybersecurity | AI & Enterprise Architecture';
   // A list: the title of the current entry is the role, and the list stays with the record in full.
@@ -4261,10 +4262,15 @@ T('profile page: the role is the headline when it is one phrase, else the curren
   assert.equal(listed.headline, LIST);
   assert.equal(listed.company, 'Example Bank');
   assert.equal(listed.companyUrl, 'https://www.linkedin.com/company/example-bank/');
-  // The same list with no current entry on the page: no role is picked out of it.
+  // The same list with no current entry on the page: its own first stated role,
+  // and the whole list stays with the record.
   const bare = onPage(atProfile(slug), profilePage(slug, painted(slug, 'Ronak Desai', LIST)), () => extractPageLeads()).rows[0];
-  assert.equal(bare.designation, '');
+  assert.equal(bare.designation, 'Chief Information Officer (CIO)', 'the first role the list itself states');
   assert.equal(bare.headline, LIST);
+  assert.equal(bare.company, '', 'no employer stated');
+  // The same list with nothing role-like in it either: blank, never a guess.
+  const words = onPage(atProfile(slug), profilePage(slug, painted(slug, 'Ronak Desai', 'SAP S/4HANA | Cybersecurity | AI & Enterprise Architecture')), () => extractPageLeads()).rows[0];
+  assert.equal(words.designation, '');
   // An initial stays part of the surname, as published; bars written as " I " are a list too.
   const sanjay = 'sanjay-joshi-parle-products';
   const byList = onPage(atProfile(sanjay), profilePage(sanjay, { ...painted(sanjay, 'Sanjay J. Joshi',
@@ -4280,11 +4286,11 @@ T('profile page: the role is the headline when it is one phrase, else the curren
   const tagline = 'CIO & CISO enabling AI-led Digital Transformation, Cyber Resilience & Enterprise Scale Operations across F&B Retail & QSR';
   const byTagline = onPage(atProfile(rahul), profilePage(rahul, painted(rahul, 'Rrahul Puuri', tagline)), () => extractPageLeads()).rows[0];
   assert.deepEqual([byTagline.firstName, byTagline.lastName, byTagline.designation, byTagline.headline], ['Rrahul', 'Puuri', '', tagline]);
-  // A past entry is never the role, even when it is the only one.
+  // A past entry is never the role; the headline's own stated one stands, and the past employer never does.
   const past = onPage(atProfile(slug), profilePage(slug, { ...painted(slug, 'Ronak Desai', LIST),
     sections: [experience(['Assistant Vice President - IT', 'Example Bank', 'https://www.linkedin.com/company/example-bank/', 'Jan 2015 - Dec 2019 · 4 yrs'])] }),
     () => extractPageLeads()).rows[0];
-  assert.deepEqual([past.designation, past.company], ['', '']);
+  assert.deepEqual([past.designation, past.company], ['Chief Information Officer (CIO)', '']);
 });
 
 T('profile page: a headline that marks its role as over names neither the role nor the employer — a former employer is never the current one', () => {
@@ -4493,6 +4499,239 @@ await TA('worker: a page the profile links is used only when its own name fits t
       assert.deepEqual([kept.name, kept.size, kept.country, kept.industry, kept.linkedinState], ['Acme Corp', '', '', '', 'mismatch']);
       assert.deepEqual(readCsv(buildCSV(w2.store.job.results))[1].slice(2, 9), ['Chief Technology Officer', '', 'Acme Corp', '', '', '', '']);
     });
+  });
+});
+
+// ---- v2.9.4: the 18:01 regression — nine names and nothing else ------------
+// The card does not always carry the headline itself, and the page's own title
+// does; the card and the Experience section are not always <section> and <li>.
+// These hold the shapes the field report's pages can take.
+
+T('profile page: the title carries the headline when the card shows none — read whether or not the heading has painted, but only when it names this same person', () => {
+  const slug = 'ronakdesai';
+  const LIST = 'Global IT Leader | CIO | CDIO | CTO | CISO | Digital Transformation Leader';
+  // The card paints the name but no headline line; the Open Graph title holds it.
+  const page = (sections) => profilePage(slug, { title: 'Ronak Desai | LinkedIn',
+    ogTitle: 'Ronak Desai - ' + LIST + ' | LinkedIn', card: profileCard(slug, 'Ronak Desai', ''), sections });
+  const row = onPage(atProfile(slug), page([experience(['Assistant Vice President - IT', 'Example Bank', 'https://www.linkedin.com/company/example-bank/', 'Jan 2021 - Present · 5 yrs'])]), () => extractPageLeads()).rows[0];
+  assert.equal(row.headline, LIST, 'the headline the page\'s own title carries');
+  assert.equal(row.designation, 'Assistant Vice President - IT', 'Experience is asked before the list is read');
+  assert.equal(row.company, 'Example Bank');
+  // No Experience on the page either: the first role the list itself states.
+  const bare = onPage(atProfile(slug), page([]), () => extractPageLeads()).rows[0];
+  assert.deepEqual([bare.headline, bare.designation, bare.company], [LIST, 'Global IT Leader', '']);
+  // A title that names somebody else never gives this one a headline.
+  const other = onPage(atProfile(slug), profilePage(slug, { title: 'Ronak Desai | LinkedIn',
+    ogTitle: 'Someone Else - Chief Marketing Officer at Rival Corp | LinkedIn', card: profileCard(slug, 'Ronak Desai', '') }),
+    () => extractPageLeads()).rows[0];
+  assert.deepEqual([other.firstName, other.headline, other.designation], ['Ronak', '', '']);
+});
+
+T('profile page: a headline set off in bars is read segment by segment, and the segment that names its employer says both', () => {
+  const slug = 'yoginder';
+  const MIXED = 'Former Chief Information Officer at Old Corp | Advisor at New Co';
+  const row = onPage(atProfile(slug), profilePage(slug, painted(slug, 'Yoginder Grewal', MIXED)), () => extractPageLeads()).rows[0];
+  assert.deepEqual([row.designation, row.company, row.headline], ['Advisor', 'New Co', MIXED],
+    'the former segment is history; the current one names the role and its employer');
+  // A bare role listed beside one that carries the employer: the one that says both.
+  const both = onPage(atProfile(slug), profilePage(slug, painted(slug, 'Yoginder Grewal', 'Founder | Chief Executive Officer at Example Foods')), () => extractPageLeads()).rows[0];
+  assert.deepEqual([both.designation, both.company], ['Chief Executive Officer', 'Example Foods']);
+  // A list of nothing but former roles names no current one.
+  const gone = onPage(atProfile(slug), profilePage(slug, painted(slug, 'Yoginder Grewal', 'Former CEO at Old Corp | Ex-CTO, Old Corp')), () => extractPageLeads()).rows[0];
+  assert.deepEqual([gone.designation, gone.company], ['', '']);
+});
+
+T('profile page: a card that is no section at all is still the card — headline, place and company link read from the block that holds them', () => {
+  const slug = 'manas-mehra';
+  // The card is a plain div tree: no <section> wraps it, and the one section on
+  // the page is the Experience below it.
+  const top = el('div', { class: 'ph5 pb5' },
+    el('div', { class: 'display-flex justify-space-between full-width' },
+      el('div', { class: 'pv-text-details__left-panel mt2' },
+        el('div', { class: 'text-body-medium break-words t-14' },
+          el('h1', { class: 'text-heading-xlarge inline break-words' }, 'Manas Mehra')),
+        el('div', { class: 'text-body-medium break-words mt1' }, 'Head of Engineering'),
+        el('div', { class: 'text-body-small t-14 t-black--light' },
+          el('span', {}, 'Pune, Maharashtra, India'),
+          el('span', { 'aria-hidden': 'true' }, ' · '),
+          el('span', {}, '500+ connections'),
+          el('span', { 'aria-hidden': 'true' }, ' · '),
+          el('a', { href: atProfile(slug) }, 'Contact info'))),
+      el('div', { class: 'pv-text-details__right-panel mt2' },
+        el('a', { class: 'pv-text-details__right-panel-item-container', href: 'https://www.linkedin.com/company/example-systems/?trk=profile' },
+          el('span', { class: 'text-body-small t-14--normal t-black--light' }, 'Current company'),
+          el('span', { class: 't-14--normal t-black t-bold' }, 'Example Systems')))));
+  const past = experience(['Senior Engineer', 'Old Corp', 'https://www.linkedin.com/company/old-corp/', 'Jan 2015 - Dec 2019 · 4 yrs']);
+  const row = onPage(atProfile(slug), profilePage(slug, { title: 'Manas Mehra | LinkedIn', card: top, sections: [past] }), () => extractPageLeads()).rows[0];
+  assert.deepEqual([row.headline, row.designation], ['Head of Engineering', 'Head of Engineering']);
+  assert.equal(row.company, 'Example Systems', 'the panel beside the name, read from the block that is the card');
+  assert.equal(row.companyUrl, 'https://www.linkedin.com/company/example-systems/?trk=profile');
+  assert.equal(row.location, 'Pune, Maharashtra, India');
+});
+
+T('profile page: an Experience section that names itself by a counted heading or by its id, with entries that are not list items, is read all the same', () => {
+  const slug = 'siddharth-shanker-v-46bbb92b';
+  const ROLE = 'Vice President, Sales';
+  const entryBlock = el('div', { class: 'artdeco-list__item' },
+    el('div', {}, el('span', { class: 'visually-hidden' }, 'Title'), el('span', {}, ROLE)),
+    el('div', {}, el('span', { class: 'visually-hidden' }, 'Company name'), el('span', {}, 'Example Foods')),
+    el('div', {}, el('span', { class: 'visually-hidden' }, 'Dates Employed'), el('span', {}, 'Jan 2020 - Present · 6 yrs')));
+  // The heading carries a count; the entries are plain blocks, not <li>.
+  const counted = onPage(atProfile(slug), profilePage(slug, { ...painted(slug, 'Siddharth Shanker V.', ROLE),
+    sections: [el('section', { class: 'artdeco-card' }, el('h2', {}, 'Experience 3'), el('div', { id: 'experience' }, entryBlock))] }),
+    () => extractPageLeads()).rows[0];
+  assert.deepEqual([counted.designation, counted.company], [ROLE, 'Example Foods']);
+  // A section with no heading at all: its own id names it.
+  const byId = onPage(atProfile(slug), profilePage(slug, { ...painted(slug, 'Siddharth Shanker V.', ROLE),
+    sections: [el('section', { class: 'artdeco-card' }, el('div', { id: 'experience' }, entryBlock))] }),
+    () => extractPageLeads()).rows[0];
+  assert.deepEqual([byId.designation, byId.company], [ROLE, 'Example Foods']);
+});
+
+await TA('worker: the ten escaped addresses come back as ten rows, each holding what its own page evidenced — a row that fails holds nobody back', async () => {
+  const items = parseCompanyInput(FIELD_PASTE).items;
+  assert.equal(items.length, 10);
+  assert.ok(items.every(i => i.type === 'profile'));
+  const CO = 'https://www.linkedin.com/company/';
+  const LIST_SANJAY = 'CTO I CIO I CDO Head of IT and Digital Transformation (Software, Infrastructure & Security, Data Analytics, Digital Transformation)';
+  const LIST_NAVNIT = 'Global IT Leader | CIO| CDIO | CTO | CISO | Digital Transformation Leader';
+  // Every person here is fictional; the ten addresses are the owner's own input.
+  const doc = (slug) => {
+    switch (slug) {
+      case 'sanjay-joshi-parle-products':
+        return profilePage(slug, { ...painted(slug, 'Sanjay J. Joshi', LIST_SANJAY),
+          sections: [experience(['Chief Technology Officer', 'Parle Products', CO + 'parle-products/', '2019 - Present'])] });
+      case 'ronakdesai':
+        // The card shows the name but no headline: only the page's title carries it.
+        return profilePage(slug, { title: 'Ronak Desai | LinkedIn', ogTitle: 'Ronak Desai - ' + LIST_NAVNIT + ' | LinkedIn',
+          card: profileCard(slug, 'Ronak Desai', ''),
+          sections: [experience(['Assistant Vice President - IT', 'Example Bank', CO + 'example-bank/', 'Jan 2021 - Present · 5 yrs'])] });
+      case 'navnitpandita':
+        return profilePage(slug, painted(slug, 'Navnit Pandita', LIST_NAVNIT));
+      case 'sangalrahul':
+        return profilePage(slug, { ...painted(slug, 'Rahul Sangal', 'Head, Digital at Coca Cola'),
+          sections: [experience(['Head, Digital', 'The Coca-Cola Company', CO + 'the-coca-cola-company/?trk=profile', '2021 - Present'])] });
+      case 'yoginder':
+        return profilePage(slug, { ...painted(slug, 'Yoginder Grewal', 'Former Chief Information Officer at Old Corp | Advisor at New Co'),
+          sections: [el('section', {}, el('div', { id: 'experience' }, el('h2', {}, 'Experience'), el('ul', {},
+            groupedEntry(['New Co', CO + 'new-co/', '2023 - Present · 3 yrs'], ['Advisor', '2023 - Present · 3 yrs']))))] });
+      case 'shivinder-pratap-singh-593155a':
+        return profilePage(slug, { ...painted(slug, 'Shivinder Pratap Singh', 'President & CEO'),
+          sections: [experience(['President & CEO', 'Example Holdings', CO + 'example-holdings/', '2018 - Present'])] });
+      case 'manas-mehra':
+        // The employer is named but not linked; two pages fit the name.
+        return profilePage(slug, { ...painted(slug, 'Manas Mehra', 'Head of Sales at Example Retail'),
+          sections: [el('section', { class: 'artdeco-card' }, el('div', { id: 'experience' },
+            el('h2', {}, 'Experience'), el('ul', {}, el('li', {},
+              el('div', {}, el('span', { class: 'visually-hidden' }, 'Title'), el('span', {}, 'Head of Sales')),
+              el('div', {}, el('span', { class: 'visually-hidden' }, 'Company name'), el('span', {}, 'Example Retail')),
+              el('div', {}, el('span', { class: 'visually-hidden' }, 'Dates Employed'), el('span', {}, 'Mar 2022 - Present'))))))] });
+      case 'swastika-johorey-2251228':
+        return profilePage(slug, shell(slug));   // a page that never shows a profile
+      case 'siddharth-shanker-v-46bbb92b':
+        return profilePage(slug, { ...painted(slug, 'Siddharth Shanker V.', 'Vice President, Sales'),
+          sections: [el('section', { class: 'artdeco-card' }, el('div', { id: 'experience' },
+            el('h2', {}, 'Experience'), el('ul', {}, el('li', {},
+              el('div', {}, el('span', { class: 'visually-hidden' }, 'Title'), el('span', {}, 'Vice President, Sales')),
+              el('div', {}, el('span', { class: 'visually-hidden' }, 'Company name'), el('span', {}, 'Example Foods')),
+              el('div', {}, el('span', { class: 'visually-hidden' }, 'Dates Employed'), el('span', {}, 'Jan 2020 - Present · 6 yrs'))))))] });
+      case 'rahulpuri1':
+        return profilePage(slug, painted(slug, 'Rrahul Puuri', 'Chief Information Officer'));
+      default:
+        return profilePage(slug, shell(slug));
+    }
+  };
+  const companyData = {
+    'parle-products': { data: { ...LI_COMPANY, name: 'Parle Products', industry: 'Food & Beverages', size: '10,001+ employees',
+      hq: 'Mumbai, Maharashtra, India', website: 'https://www.parleproducts.example/', url: CO + 'parle-products/about/' } },
+    'example-bank': { data: { ...LI_COMPANY, name: 'Example Bank', industry: 'Banking', size: '1,001-5,000 employees',
+      hq: 'Mumbai, Maharashtra, India', website: 'https://www.examplebank.example/', url: CO + 'example-bank/about/' } },
+    'the-coca-cola-company': { data: { ...LI_COMPANY, name: 'The Coca-Cola Company', industry: 'Beverage Manufacturing', size: '10,001+ employees',
+      hq: 'Atlanta, Georgia, United States', website: 'https://www.coca-cola.com/', url: CO + 'the-coca-cola-company/about/' } },
+    'new-co': { data: { ...LI_COMPANY, name: 'New Co', industry: 'Consulting', size: '51-200 employees',
+      hq: 'Mumbai, Maharashtra, India', website: 'https://www.newco.example/', url: CO + 'new-co/about/' } },
+    'example-holdings': { data: { ...LI_COMPANY, name: 'Example Holdings', industry: 'Conglomerates', size: '501-1,000 employees',
+      hq: 'Mumbai, Maharashtra, India', website: 'https://www.exampleholdings.example/', url: CO + 'example-holdings/about/' } }
+  };
+  const respond = (url) => {
+    if (/bing\.com\/search\?/.test(url)) {
+      const q = queryOf(url);
+      if (/"Example Foods"/.test(q)) throw new Error('The search tab was closed.');
+      if (/"Example Retail"/.test(q)) return bingPage([
+        { url: CO + 'example-retail/', title: 'Example Retail | LinkedIn', snippet: 'Example Retail is a retailer.' },
+        { url: CO + 'example-retail-india/', title: 'Example Retail India | LinkedIn', snippet: 'Example Retail India is the regional arm of Example Retail.' }]);
+      return bingPage(WITHOUT_PROFILES);
+    }
+    if (/linkedin\.com\/company\//.test(url)) {
+      const s = (String(url).match(/company\/([^/?#]+)/) || [])[1];
+      return companyData[s] || null;
+    }
+    if (/linkedin\.com\/in\//.test(url)) {
+      const slug = (String(url).match(/linkedin\.com\/in\/([^/?#]+)/) || [])[1];
+      return { doc: doc(slug) };
+    }
+    return null;
+  };
+  await withWorker({ respond, settings: plainSettings }, async (w) => {
+    await w.send({ type: 'start', items });
+    await waitUntil(() => w.store.job && !w.store.job.running);
+    assert.equal(w.store.job.results.length, 10);
+    assert.ok(w.store.job.results.every(c => c.status === 'done'), 'every row finishes, whatever its page said');
+    const by = Object.fromEntries(w.store.job.results.map(c => [c.url.replace(/^.*\/in\//, '').replace(/\/$/, ''), c]));
+    const want = (slug) => by[slug];
+    // Read with everything: the role Experience states outranks the list in the headline.
+    assert.deepEqual([want('sanjay-joshi-parle-products').people[0].name, want('sanjay-joshi-parle-products').people[0].designation, want('sanjay-joshi-parle-products').name],
+      ['Sanjay J. Joshi', 'Chief Technology Officer', 'Parle Products']);
+    assert.equal(want('sanjay-joshi-parle-products').country, 'India');
+    // The headline only the page's title carries: read, and Experience asked first.
+    assert.deepEqual([want('ronakdesai').people[0].headline, want('ronakdesai').people[0].designation, want('ronakdesai').name],
+      [LIST_NAVNIT, 'Assistant Vice President - IT', 'Example Bank']);
+    // No Experience on the page: the first role the list itself states, and no invented employer.
+    assert.deepEqual([want('navnitpandita').people[0].designation, want('navnitpandita').name, want('navnitpandita').country],
+      ['Global IT Leader', '', '']);
+    // The company's country is its own; where the person is stays apart.
+    assert.deepEqual([want('sangalrahul').name, want('sangalrahul').country, want('sangalrahul').people[0].location],
+      ['The Coca-Cola Company', 'United States', 'Bengaluru, Karnataka, India']);
+    assert.equal(want('sangalrahul').website, 'https://www.coca-cola.com/');
+    // A former role in the headline is history; the current one and its employer stand.
+    assert.deepEqual([want('yoginder').people[0].designation, want('yoginder').name], ['Advisor', 'New Co']);
+    assert.equal(want('shivinder-pratap-singh-593155a').people[0].name, 'Shivinder Pratap Singh');
+    // Two pages fit the employer: the company cells stay blank and the note says which.
+    assert.deepEqual([want('manas-mehra').name, want('manas-mehra').people[0].designation], ['Example Retail', 'Head of Sales']);
+    assert.deepEqual(want('manas-mehra').companyAmbiguous, ['example-retail', 'example-retail-india']);
+    assert.deepEqual([want('manas-mehra').size, want('manas-mehra').country, want('manas-mehra').industry], ['', '', '']);
+    // A page that never shows a profile: the row keeps the address alone, and the rows after it still finish.
+    assert.equal(want('swastika-johorey-2251228').profileState, 'unreadable');
+    assert.equal(want('swastika-johorey-2251228').people[0].name, '');
+    assert.equal(want('siddharth-shanker-v-46bbb92b').profileState, 'read', 'the row after the unreadable one was read');
+    // The lookup failed; the person's own cells are kept and the note names the company.
+    assert.deepEqual([want('siddharth-shanker-v-46bbb92b').name, want('siddharth-shanker-v-46bbb92b').people[0].designation],
+      ['Example Foods', 'Vice President, Sales']);
+    assert.equal(want('siddharth-shanker-v-46bbb92b').linkedinState, 'error');
+    // Headline-only evidence: the stated role, no invented employer.
+    assert.deepEqual([want('rahulpuri1').people[0].name, want('rahulpuri1').people[0].designation, want('rahulpuri1').name],
+      ['Rrahul Puuri', 'Chief Information Officer', '']);
+    // The CSV: ten rows, the header, the supplied address in LINKEDIN_URL alone.
+    const table = readCsv(buildCSV(w.store.job.results));
+    assert.equal(table.length, 11);
+    assert.equal(table[0].join(','), CRM_EXPORT_HEADERS.join(','));
+    const csvBy = Object.fromEntries(table.slice(1).map(r => [r[9], r]));
+    assert.deepEqual(csvBy[atProfile('swastika-johorey-2251228')].slice(0, 9), ['', '', '', '', '', '', '', '', ''], 'no cell holds a guess');
+    assert.deepEqual([csvBy[atProfile('sangalrahul')][6], csvBy[atProfile('sangalrahul')][8]], ['United States', 'coca-cola.com']);
+    // The optional placeholder, on the same rows, only where the user asked for it.
+    const filled = readCsv(buildCSV(w.store.job.results, { fillMissing: true })).find(r => r[9] === atProfile('swastika-johorey-2251228'));
+    assert.deepEqual(filled.slice(0, 9), Array(9).fill('Not Found'));
+    const notes = companyNotices(w.store.job.results).join(' | ');
+    assert.match(notes, /names no current company LeadScout could confirm/);
+    assert.match(notes, /fits several LinkedIn pages \(example-retail, example-retail-india\)/);
+    assert.match(notes, /The company page for “Example Foods”, the company named on https:\/\/www\.linkedin\.com\/in\/siddharth-shanker-v-46bbb92b\/, could not be opened/);
+    assert.match(notes, /showed no profile details/);
+    // A search ran only where the profile gave no company page to read. The one
+    // whose tab would not answer is not counted here: its row says the failure.
+    const bings = w.opened.filter(u => /bing\.com/.test(u)).map(queryOf);
+    assert.equal(bings.length, 1, JSON.stringify(bings));
+    assert.match(bings[0], /"Example Retail" site:linkedin\.com\/company/);
+    assert.match(String(want('siddharth-shanker-v-46bbb92b').companyError), /search tab was closed/i);
   });
 });
 

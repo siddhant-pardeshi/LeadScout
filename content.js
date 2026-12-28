@@ -71,7 +71,7 @@ export function extractPageLeads(options = {}) {
     return { firstName: parts[0], lastName: parts.slice(1).join(' ') };
   };
 
-  const ROLE_HINT = /\b(ceo|cto|cio|coo|cfo|ciso|cpo|chief|founder|co-?founder|president|owner|partner|director|head|vp|vice president|manager|lead|principal|engineer|architect|scientist|analyst|consultant|officer|specialist)\b/i;
+  const ROLE_HINT = /\b(ceo|cto|cio|coo|cfo|ciso|cpo|chief|founder|co-?founder|president|owner|partner|director|head|vp|vice president|manager|lead|leader|advisor|principal|engineer|architect|scientist|analyst|consultant|officer|specialist)\b/i;
   const roleIn = (text) => {
     const lines = String(text || '').split(/\n+/).map(clean).filter(Boolean);
     return lines.find(l => ROLE_HINT.test(l) && l.length <= 160) || '';
@@ -208,21 +208,28 @@ export function extractPageLeads(options = {}) {
     // The person, from the rendered heading first: it is what the visitor sees.
     // The page's title is read only while that heading has not been painted.
     const h1 = document.querySelector('main h1') || document.querySelector('h1');
+    // This profile's own Person block, when the page carries one.
+    const mine = elsewhere ? null : typed('Person').find(n => [n.url, n['@id'], n.mainEntityOfPage]
+      .concat(Array.isArray(n.sameAs) ? n.sameAs : (n.sameAs ? [n.sameAs] : []))
+      .some(u => isThisProfile(typeof u === 'object' && u ? u['@id'] : u)));
     let name = asName(linesOf(h1)[0] || '');
     const fromHeader = !!name;
-    let metaHeadline = fromHeader ? '' : (titled.map(p => p.rest).filter(Boolean)[0] || '');
     if (!name && !elsewhere) {
       name = titled.map(p => asName(p.name)).find(Boolean) || '';
-      if (!name) {
-        // A Person block that states which profile it describes.
-        const mine = typed('Person').find(n => [n.url, n['@id'], n.mainEntityOfPage]
-          .concat(Array.isArray(n.sameAs) ? n.sameAs : (n.sameAs ? [n.sameAs] : []))
-          .some(u => isThisProfile(typeof u === 'object' && u ? u['@id'] : u)));
-        if (mine) {
-          name = asName(mine.name);
-          if (typeof mine.jobTitle === 'string') metaHeadline = clean(mine.jobTitle);
-        }
-      }
+      if (!name && mine) name = asName(mine.name);
+    }
+    // The headline the page's own title carries ("Name - Headline", as the Open
+    // Graph title writes it) is read whether or not the heading has painted: the
+    // card does not always show the headline itself, and a signed-in tab's own
+    // title holds the name alone. Only a title that names this same person is
+    // used — one for somebody else never does. A Person block for this profile
+    // is the same kind of source.
+    let metaHeadline = '';
+    if (!elsewhere) {
+      const own = titled.find(p => p.rest && asName(p.name) &&
+        (!name || asName(p.name).toLowerCase() === name.toLowerCase()));
+      if (own) metaHeadline = clean(own.rest);
+      else if (mine && typeof mine.jobTitle === 'string') metaHeadline = clean(mine.jobTitle);
     }
     // Nobody named means the page has nothing to offer yet: the caller waits,
     // or reports the page unreadable. A row without a person is never written.
@@ -251,7 +258,25 @@ export function extractPageLeads(options = {}) {
       !/\b\d+\+?\s*(?:connections|followers)\b|\bContact info\b|\bMetropolitan Area\b/i.test(t);
     // The profile's own card, at the top of the page. Nothing below it is read
     // for the headline: the rail beside it holds other people and their roles.
-    const card = h1 ? (h1.closest('section') || h1.parentElement) : null;
+    // The card is the heading's section when that section is the card; some
+    // layouts put no section around the heading, or one that wraps the page's
+    // whole column, so the card is found by what it holds — the largest block
+    // around the heading that carries none of the page's sections, whatever
+    // tag it is made of.
+    const holdsSections = (n) => [...n.querySelectorAll('h2, h3')]
+      .some(h => /^(?:experience|about|education|licenses|volunteer|skills)\b/i.test(textOf(h)));
+    const cardOf = (head) => {
+      const inCard = (n) => n && n !== document.body && textOf(n).length <= 1600 && !holdsSections(n);
+      const own = head.closest('section');
+      if (inCard(own)) return own;
+      let card = null;
+      for (let n = head.parentElement; n && n !== document.body; n = n.parentElement) {
+        if (!inCard(n)) break;
+        card = n;
+      }
+      return card || head.parentElement;
+    };
+    const card = h1 ? cardOf(h1) : null;
     const cardLines = card ? linesOf(card).slice(0, 12) : [];
     let headline = '';
     if (card) {
@@ -302,9 +327,29 @@ export function extractPageLeads(options = {}) {
     const headlineRole = company ? clean(headline.replace(/\s+(?:at|@)\s+.*$/i, '')) : headline;
     let companyUrl = '';
     let role = '';   // the title of the current Experience entry, when the page gives one
-    const exp = [...document.querySelectorAll('section')].find(s => /^experience$/i.test(textOf(s.querySelector('h2, h3'))));
+    // The Experience section: its heading is "Experience" (some layouts carry a
+    // count after it), and the section is known by that heading or by its own
+    // id. Its entries are the list's items — or, without a list, the first
+    // block inside it that is an entry and not the section's own header.
+    const idOf = (n) => (n ? String(n.id || n.getAttribute('id') || '') : '');
+    const exp = [...document.querySelectorAll('section')].find(s =>
+      /^experience\b/i.test(textOf(s.querySelector('h2, h3'))) ||
+      /^experience\b/i.test(idOf(s.querySelector('[id^="experience"]'))));
+    const entryFrom = (anchor) => {
+      const items = anchor.querySelectorAll('li');
+      if (items.length) return items[0];
+      for (const n of [...anchor.children]) {
+        if (/^experience\b/i.test(textOf(n.querySelector('h2, h3')))) continue;   // the section's own header
+        if (n.querySelector('a[href*="/company/"]') || labelled(n).length) return n;
+      }
+      return null;
+    };
     // The topmost entry only, and only while its dates have no end.
-    const entry = exp ? exp.querySelector('li') : null;
+    let entry = null;
+    if (exp) {
+      const anchor = exp.querySelector('ul') || exp.querySelector('[id^="experience"]') || exp;
+      entry = entryFrom(anchor);
+    }
     const parts = entry ? labelled(entry) : [];
     const dates = parts.filter(p => /date|duration/.test(p.label) || DATED.test(p.text));
     if (entry && (!parts.some(p => DATED.test(p.text)) || dates.some(p => /\bpresent\b/i.test(p.text)))) {
@@ -343,12 +388,41 @@ export function extractPageLeads(options = {}) {
 
     // ---- the current role -------------------------------------------------------
     // The headline is the role when it is one phrase ("Chief Information Officer",
-    // "Head, Digital at Coca Cola"). A list of keywords set off by bars is not a
-    // role: the title of the current Experience entry is taken then, and when
-    // the page gives neither the role is left blank rather than picked from a list.
+    // "Head, Digital at Coca Cola"). A headline set off in bars lists several:
+    // the title of the current Experience entry is asked for first, and when the
+    // page gives none the headline's own segments are read — the first that
+    // states one role, with its employer when the segment names one. A segment
+    // that marks its role as over is history, like the headline that does, and
+    // when nothing states one role the cell is blank and the full headline is
+    // kept on the record for review.
     const LISTED = /\||•|·|\b[A-Z]{2,6}\s+I\s+[A-Z]{2,6}\b/;
     const oneRole = headline && !LISTED.test(headline) && !former ? headlineRole : '';
-    const designation = (oneRole.length <= 80 ? oneRole : '') || role || '';
+    let segmentRole = '';
+    let segmentCompany = '';
+    if (headline && !oneRole && !role) {
+      const segments = clean(headline)
+        .replace(/\b([A-Z]{2,6})\s+I\s+(?=[A-Z]{2,6}\b)/g, '$1\u0001')
+        .split(/\s*[|•·\u0001]\s*/)
+        .map(s => clean(s)).filter(Boolean);
+      // A segment that names its employer says the role and the employer
+      // together; one is preferred over a bare role listed beside it.
+      let bareRole = '';
+      for (const seg of segments) {
+        if (seg.length > 80 || FORMER_ROLE.test(seg) || !headlineOk(seg)) continue;
+        const at = seg.match(/\s(?:at|@)\s+([^|•·\n]{2,80})/i);
+        const own = at ? clean(seg.replace(/\s+(?:at|@)\s+.*$/i, '')) : seg;
+        if (!own || !ROLE_HINT.test(own)) continue;
+        if (at) {
+          segmentRole = own;
+          segmentCompany = clean(at[1]);
+          break;
+        }
+        if (!bareRole) bareRole = own;
+      }
+      if (!segmentRole && bareRole) segmentRole = bareRole;
+    }
+    if (!company && segmentCompany) company = segmentCompany;
+    const designation = (oneRole.length <= 80 ? oneRole : '') || role || segmentRole || '';
     const topText = textOf((document.querySelector('main') || document.body)).slice(0, 1200);
     add({
       firstName: splitName(name).firstName,
